@@ -1,14 +1,14 @@
 # <img src="./docs/Waypoint-logo-notext.png" height="30" /> Waypoint
 
-Branchable agent containers: checkpoint a running sandbox (files, memory and live terminal sessions) and fork it into many independent live copies. Built on CRIU and OverlayFS.
+Branchable agent containers: checkpoint a running environment (files, memory and live terminal sessions) and fork it into many independent live copies. Built on CRIU and OverlayFS.
 
 > **Naming note:** Waypoint was previously called **Checkpoint-lite**. Some older blog posts, videos, and public announcements may still use the Checkpoint-lite name; they refer to the same project lineage.
 
 ## Overview 🌟
 
 `waypoint` provides a simple interface to checkpoint running processes and restore them into concurrent live forks,
-while capturing their memory state, live terminal sessions, and filesystem changes. Unlike heavyweight container
-solutions, this tool focuses on minimal overhead by directly orchestrating existing kernel features and redesigning
+while capturing their memory state, live terminal sessions, and filesystem changes. Unlike full container
+engines, this tool focuses on minimal overhead by directly orchestrating existing kernel features and redesigning
 terminal session management.
 
 ### Key Features
@@ -310,8 +310,8 @@ Special options:
 
 #### 1.2. Build Environment with Dockerfile (since v0.5.0)
 
-You can alternatively build a sandbox environment directly with the `build` command, just like a Docker build.
-This will set up a sandboxed environment with the provided Dockerfile and start
+You can alternatively build an environment directly with the `build` command, just like a Docker build.
+This will set up an environment with the provided Dockerfile and start
 the `main` Bash fork in it.
 
 ```bash
@@ -321,10 +321,10 @@ sudo waypoint build /path/to/your/Dockerfile-directory
 Output:
 ```
 (Some build output from buildah...)
-Sandbox environment built successfully!
+Environment built successfully!
 Session ID: a1b2c3d4e5f6g7h8
 Work in this directory: /tmp/waypoint-sessions/a1b2c3d4e5f6g7h8/work
-Sandbox bash PID: 1234
+Shell PID: 1234
 
 Save the session ID for future operations!
 ```
@@ -522,10 +522,10 @@ session ID with the one returned by `build`.
 # Initialize environment using a Dockerfile
 sudo waypoint build /home/docker-tasks/context
 ## (Some build output from buildah...)
-## Sandbox environment built successfully!
+## Environment built successfully!
 ## Session ID: abc123def456
 ## Work in this directory: /tmp/waypoint-sessions/abc123def456/work
-## Sandbox bash PID: 123456
+## Shell PID: 123456
 ##
 ## Save the session ID for future operations!
 

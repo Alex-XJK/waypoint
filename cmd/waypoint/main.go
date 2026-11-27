@@ -241,17 +241,17 @@ func main() {
 
 		overlayPath, bashPid, err := manager.BuildEnvironment(dockerfileDir, quiet)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error building sandbox image: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error building image: %v\n", err)
 			os.Exit(1)
 		}
 
 		if quiet {
 			fmt.Printf("%s,%s,%d\n", sessionID, overlayPath, bashPid)
 		} else {
-			fmt.Printf("Sandbox environment built successfully!\n")
+			fmt.Printf("Environment built successfully!\n")
 			fmt.Printf("Session ID: %s\n", sessionID)
 			fmt.Printf("Work in this directory: %s\n", overlayPath)
-			fmt.Printf("Sandbox bash PID: %d\n", bashPid)
+			fmt.Printf("Shell PID: %d\n", bashPid)
 			fmt.Printf("\nSave the session ID for future operations!\n")
 		}
 
