@@ -9,15 +9,18 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"testing"
 	"time"
 )
 
 type fsDiffBenchResult struct {
-	WaypointMS float64 `json:"waypoint_ms"`
-	WriteWaypointMS    float64 `json:"write_waypoint_ms"`
-	GNUMS     float64 `json:"gnu_ms"`
+	NumRuns  int     `json:"num_runs"`
+	AvgWaypointMS float64 `json:"average_waypoint_ms"`
+	MedWaypointMS float64 `json:"median_waypoint_ms"`
+	AvgGNUMS     float64 `json:"average_gnu_ms"`
+	MedGNUMS     float64 `json:"median_gnu_ms"`
 }
 
 // TestFSDiffServe runs as a small helper process.
@@ -56,6 +59,7 @@ func serveFSDiff(args []string) error {
 	leftID := fs.String("left", "A", "Left checkpoint ID")
 	rightID := fs.String("right", "B", "Right checkpoint ID")
 	targetDir := fs.String("target", "/", "Target directory")
+	numRuns := fs.Int("runs", 5, "Number of runs to average")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -93,32 +97,62 @@ func serveFSDiff(args []string) error {
 	// Keep the mounts alive until Bash sends "cleanup" or closes stdin.
 	defer d.close()
 
-	// One warm up before each measured run for cache effects.
-	// WAYPOINT DIFF
-	_, _, warmWaypointErr := runWaypointDiff(manager, d, normalizedTargetDir, false)
+	// Warm results: one warm up for each with output, then alternate *numRuns measured runs for cache effects.
+	_, warmWaypointErr := runWaypointDiff(manager, d, normalizedTargetDir, true)
 	if warmWaypointErr != nil {
 		return fmt.Errorf("run Waypoint diff: %w", warmWaypointErr)
 	}
-	fsDuration, writeDuration, waypointErr := runWaypointDiff(manager, d, normalizedTargetDir, true)
-	if waypointErr != nil {
-		return fmt.Errorf("run Waypoint diff: %w", waypointErr)
+	_, warmGNUErr := runGNUDiff(d, true)
+	if warmGNUErr != nil {
+		return fmt.Errorf("run GNU diff: %w", warmGNUErr)
+	}
+	var fsDurs []time.Duration
+	var gnuDurs []time.Duration
+	for i := 0; i < *numRuns; i++ {
+		fsDuration, waypointErr := runWaypointDiff(manager, d, normalizedTargetDir, false)
+		if waypointErr != nil {
+			return fmt.Errorf("run Waypoint diff: %w", waypointErr)
+		}
+		fsDurs = append(fsDurs, fsDuration)
+
+		gnuDuration, gnuErr := runGNUDiff(d, false)
+		if gnuErr != nil {
+			return fmt.Errorf("run GNU diff: %w", gnuErr)
+		}
+		gnuDurs = append(gnuDurs, gnuDuration)
 	}
 
-	// UNIX DIFF
-	_, warmUnixErr := runUnixDiff(d, true)
-	if warmUnixErr != nil {
-		return fmt.Errorf("run UNIX diff: %w", warmUnixErr)
+	// get average and mean
+	averageMs := func(durs []time.Duration) float64 {
+		var total time.Duration
+		for _, dur := range durs {
+			total += dur
+		}
+		return float64(total.Nanoseconds()) / float64(len(durs)) / 1e6
 	}
-	unixDuration, unixErr := runUnixDiff(d, false)
-	if unixErr != nil {
-		return fmt.Errorf("run UNIX diff: %w", unixErr)
+	medianMs := func(durs []time.Duration) float64 {
+		n := len(durs)
+		if n == 0 {
+			return 0
+		}
+		sorted := make([]time.Duration, n)
+		copy(sorted, durs)
+		sort.Slice(sorted, func(i, j int) bool {
+			return sorted[i] < sorted[j]
+		})
+		if n%2 == 1 {
+			return float64(sorted[n/2].Nanoseconds()) / 1e6
+		}
+		return float64((sorted[n/2-1]+sorted[n/2]).Nanoseconds()) / 2e6
 	}
 
-	// Write out timing result
+	// Write out timing result in ms
 	result := fsDiffBenchResult{
-		WaypointMS: float64(fsDuration.Nanoseconds()) / 1e6,
-		WriteWaypointMS:    float64(writeDuration.Nanoseconds()) / 1e6,
-		GNUMS:     float64(unixDuration.Nanoseconds()) / 1e6,
+		NumRuns: *numRuns,
+		AvgWaypointMS: averageMs(fsDurs),
+		MedWaypointMS: medianMs(fsDurs),
+		AvgGNUMS:     averageMs(gnuDurs),
+		MedGNUMS:     medianMs(gnuDurs),
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		return fmt.Errorf("write helper result: %w", err)
@@ -142,33 +176,30 @@ func serveFSDiff(args []string) error {
 	return nil
 }
 
-func runWaypointDiff(manager *Manager, d *DiffFS, normalizedTargetDir string, measureWrite bool) (time.Duration, time.Duration, error) {
+func runWaypointDiff(manager *Manager, d *DiffFS, normalizedTargetDir string, warmup bool) (time.Duration, error) {
 	
 	start := time.Now()
 	result, err := manager.getFSDiff(d, normalizedTargetDir)
 	fsDuration := time.Since(start)
 
 	if err != nil {
-		return 0, 0, fmt.Errorf("getFSDiff: %w", err)
+		return 0, fmt.Errorf("getFSDiff: %w", err)
 	}
 
-	writeDuration := time.Duration(0)
-	if measureWrite {
-		start = time.Now()
+	if warmup {
 		data, err := json.MarshalIndent(result, "", "  ")
 		if err != nil {
-			return 0, 0, fmt.Errorf("marshal diff result: %w", err)
+			return 0, fmt.Errorf("marshal diff result: %w", err)
 		}
 		if _, err := os.Stderr.Write(append(data, '\n')); err != nil {
-			return 0, 0, fmt.Errorf("write diff result to stderr: %w", err)
+			return 0, fmt.Errorf("write diff result to stderr: %w", err)
 		}
-		writeDuration = time.Since(start)
 	}
 
-	return fsDuration, writeDuration, nil
+	return fsDuration, nil
 }
 
-func runUnixDiff(d *DiffFS, warmup bool) (time.Duration, error) {
+func runGNUDiff(d *DiffFS, warmup bool) (time.Duration, error) {
 	unixCmd := exec.Command(
 		"diff",
 		"-qr",

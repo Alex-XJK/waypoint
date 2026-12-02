@@ -9,7 +9,7 @@
 #   sudo ./scripts/bench-fs-diff.sh 100 20
 #
 # Optional environment:
-#   RUNS=5
+#   RUNS=10
 #   WAYPOINT_BIN=/path/to/waypoint
 #   FS_DIFF_TEST_BINARY=/path/to/fsdiff-test
 #   TARGET_DIR=/
@@ -34,7 +34,7 @@ FILES_PER_DIR="${2:?Usage: $0 NUM_DIRS FILES_PER_DIR}"
     exit 1
 }
 
-RUNS="${RUNS:-5}"
+RUNS="${RUNS:-10}"
 TARGET_DIR="${TARGET_DIR:-/}"
 BENCH_COMMAND="${BENCH_COMMAND:-touch /test.txt}"
 
@@ -90,7 +90,7 @@ echo "Directories: $NUM_DIRS"
 echo "Files per directory: $FILES_PER_DIR"
 echo "Total initial files in addition to python:3.11-slim: $((NUM_DIRS * FILES_PER_DIR))"
 echo "Target directory: $TARGET_DIR"
-echo "GNU diff runs: $RUNS"
+echo "Measured diff runs: $RUNS"
 echo
 
 # ---------------------------------------------------------------------------
@@ -131,7 +131,7 @@ echo "Session: $SESSION"
 echo "Creating checkpoint A..."
 "$W" checkpoint "$SESSION" A
 
-echo "Applying benchmark changes..."
+echo "Applying benchmark change for second checkpoint..."
 "$W" exec "$SESSION" main -- "$BENCH_COMMAND"
 
 echo "Creating checkpoint B..."
@@ -157,7 +157,8 @@ coproc FS_DIFF {
         --session "$SESSION" \
         --left A \
         --right B \
-        --target "$TARGET_DIR"
+        --target "$TARGET_DIR" \
+        --runs "$RUNS"
 }
 
 HELPER_PID="$FS_DIFF_PID"
@@ -168,9 +169,11 @@ if ! IFS= read -r HELPER_RESULT <&"${HELPER_OUT}"; then
     die "Go helper exited before returning mount information"
 fi
 
-WAYPOINT_MS="$(jq -er '.waypoint_ms' <<<"$HELPER_RESULT")"
-WRITE_WAYPOINT_MS="$(jq -er '.write_waypoint_ms' <<<"$HELPER_RESULT")"
-GNU_MS="$(jq -er '.gnu_ms' <<<"$HELPER_RESULT")"
+NUM_RUNS="$(jq -er '.num_runs' <<<"$HELPER_RESULT")"
+AVG_WAYPOINT_MS="$(jq -er '.average_waypoint_ms' <<<"$HELPER_RESULT")"
+MED_WAYPOINT_MS="$(jq -er '.median_waypoint_ms' <<<"$HELPER_RESULT")"
+AVG_GNU_MS="$(jq -er '.average_gnu_ms' <<<"$HELPER_RESULT")"
+MED_GNU_MS="$(jq -er '.median_gnu_ms' <<<"$HELPER_RESULT")"
 
 # ---------------------------------------------------------------------------
 # Results
@@ -179,7 +182,9 @@ echo
 echo "Results"
 echo "----------------------------------------"
 
-printf "%-24s %12s\n" "Waypoint getFSDiff" "$WAYPOINT_MS"
-printf "%-24s %12s\n" "Waypoint write time" "$WRITE_WAYPOINT_MS"
-printf "%-24s %12s\n" "GNU diff" "$GNU_MS"
+printf "%-24s %12s\n" "Number of iterations" "$NUM_RUNS"
+printf "%-24s %12s\n" "Waypoint getFSDiff average ms" "$AVG_WAYPOINT_MS"
+printf "%-24s %12s\n" "Waypoint getFSDiff median ms" "$MED_WAYPOINT_MS"
+printf "%-24s %12s\n" "GNU diff average ms" "$AVG_GNU_MS"
+printf "%-24s %12s\n" "GNU diff median ms" "$MED_GNU_MS"
 echo "Mounts and session will now be cleaned up."
