@@ -257,8 +257,8 @@ _waypoint()
 
     if (( cword == 1 )); then
         _waypoint_complete_words "$cur" \
-            init build checkpoint fork exec cp diff blame snapshot create \
-            fork-exec destroy list suspend cleanup info version --version -v
+            init build checkpoint fork exec cp diff blame snapshot create fork-exec \
+            destroy list suspend cleanup info version --version -v
         return
     fi
 
@@ -355,9 +355,14 @@ _waypoint()
             fi
             ;;
         blame)
-            # The path is inside the environment and stays user-supplied.
+            # <checkpoint-id> <path>... [--lines] [--paths-from FILE|-]; the
+            # paths are inside the checkpoint, so they are not completed.
             if (( cword == 3 )); then
                 _waypoint_complete_checkpoints "$cur" "${words[2]}"
+            elif (( cword > 4 )) && [[ "${words[cword-1]}" == --paths-from ]]; then
+                _waypoint_complete_paths "$cur"
+            elif (( cword > 4 )); then
+                _waypoint_complete_words "$cur" --lines --paths-from
             fi
             ;;
         list)

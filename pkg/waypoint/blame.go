@@ -404,52 +404,13 @@ func normalizePath(targetDir string) (string, error) {
 
 // Entry point for blame
 func (m *Manager) PrintBlame(ckptID, path string) error {
-	if err := validateCheckpointID(ckptID); err != nil {
-		return fmt.Errorf("invalid checkpoint ID %s: %w", ckptID, err)
-	}
-	metadata, err := m.loadMetadata(ckptID)
-	if err != nil {
-		return fmt.Errorf("failed to read metadata for checkpoint %s: %w", ckptID, err)
-	}
-	if metadata.Status != CheckpointStatusReady {
-		return fmt.Errorf("checkpoint %s is not ready (status: %s)", ckptID, metadata.Status)
-	}
-	normalizedTargetPath, err := normalizePath(path)
+	chain, err := m.loadBlameChain(ckptID)
 	if err != nil {
 		return err
 	}
-
-	ckptIDs := append([]string(nil), metadata.LayerIDs...)
-	originalDir := metadata.OriginalDir
-	// first check through original dir to set up visibility of target path
-	state := &state{
-		visible:      false,
-		rootViewPath: "",
-		ckptID:       "original",
-	}
-	if _, err := advance(state, originalDir, "original", normalizedTargetPath); err != nil {
-		return err
-	}
-	// then advance through checkpoint layers, collecting what each did to the target
-	var events []*blameEvent
-	for _, ckptID := range ckptIDs {
-		event, err := advance(state, m.checkpointUpperDir(ckptID), ckptID, normalizedTargetPath)
-		if err != nil {
-			return err
-		}
-		if event != nil {
-			events = append(events, event)
-		}
-	}
-	blamedCkpts, err := buildBlameRecords(events)
+	result, err := chain.blame(m, path)
 	if err != nil {
 		return err
-	}
-
-	result := BlameResult{
-		TargetPath:   normalizedTargetPath,
-		TargetCkptID: ckptID,
-		Records:      blamedCkpts,
 	}
 
 	enc := json.NewEncoder(os.Stdout)
