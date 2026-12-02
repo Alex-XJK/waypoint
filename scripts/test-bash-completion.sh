@@ -205,7 +205,7 @@ PATH=$saved_path
 complete_line 'waypoint fork "demo-session" c' waypoint fork '"demo-session"' c
 exactly c-alpha c.beta
 
-for command in fork info blame; do
+for command in fork info; do
     complete_words waypoint "$command" demo-session ''
     exactly c-alpha c.beta
 done
@@ -215,12 +215,14 @@ complete_words waypoint diff demo-session c-alpha c.beta --
 exactly --dir
 complete_words waypoint diff demo-session c-alpha c.beta --dir ''
 empty
-complete_words waypoint blame demo-session c
+complete_words waypoint blame demo-session ''
 exactly c-alpha c.beta
-complete_words waypoint blame demo-session c-alpha ''
-empty
-complete_words waypoint blame demo-session c-alpha /app/main.py ''
-empty
+complete_words waypoint blame demo-session c-alpha /app/
+empty # paths inside a checkpoint are not completed
+complete_words waypoint blame demo-session c-alpha /app/a.py --
+exactly --lines --paths-from
+complete_words waypoint blame demo-session c-alpha /app/a.py --lines --p
+exactly --paths-from
 for command in exec fork-exec snapshot; do
     complete_words waypoint "$command" demo-session worker
     exactly worker-1
