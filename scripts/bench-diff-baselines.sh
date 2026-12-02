@@ -127,18 +127,13 @@ SESSION="$(printf '%s\n' "$BUILD_OUTPUT" | sed -n '1{s/,.*//;p;}')"
 [[ -n "$SESSION" ]] || die "Could not parse session ID from waypoint build output"
 
 echo "Session: $SESSION"
+echo
 
-echo "Creating checkpoint A..."
 "$W" checkpoint "$SESSION" A
-
-echo "Applying benchmark change for second checkpoint..."
+echo "Exec command: $BENCH_COMMAND"
 "$W" exec "$SESSION" main -- "$BENCH_COMMAND"
-
-echo "Creating checkpoint B..."
 "$W" checkpoint "$SESSION" B
 
-echo
-echo "Checkpoints created."
 echo
 
 # ---------------------------------------------------------------------------
@@ -187,4 +182,6 @@ printf "%-24s %12s\n" "Waypoint getFSDiff average ms" "$AVG_WAYPOINT_MS"
 printf "%-24s %12s\n" "Waypoint getFSDiff median ms" "$MED_WAYPOINT_MS"
 printf "%-24s %12s\n" "GNU diff average ms" "$AVG_GNU_MS"
 printf "%-24s %12s\n" "GNU diff median ms" "$MED_GNU_MS"
+
+echo
 echo "Mounts and session will now be cleaned up."
