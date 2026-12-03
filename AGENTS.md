@@ -334,3 +334,13 @@ next one.
   `scripts/demo.sh` is now `scripts/test-basic.sh`, `scripts/benchmark.sh` is
   `scripts/bench-basic.sh` and `scripts/membench.sh` is `scripts/bench-memory.sh`.
   The README still names `scripts/demo.sh` and `scripts/benchmark.sh`.
+- **Compose and fabric attachment.** `--attach`, `waypoint compose`, guest options,
+  the member-session guard, and the `setup check` pasta test are not yet in the
+  public documents. Draft text from before this rule is in commit `d9fb8e8`:
+  - README (`git show d9fb8e8:README.md`): section 4.1, "Connect Forks of Different
+    Sessions", and section 9, "Multi-Service Projects with Compose Files". Also its
+    pointer to both from the private-mode paragraph, and `groups/<project>/` in the
+    session-registry tree.
+  - CHANGELOG: the `Unreleased` entries.
+  - INSTALL: a paragraph under the `private` mode requirements on SELinux-confined
+    pasta and the unconfined-copy workaround that `setup check` prints.

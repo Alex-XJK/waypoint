@@ -273,11 +273,7 @@ mode every fork runs in the host network namespace. In `private` mode each fork,
 including `main`, gets its own network namespace, so forks of one checkpoint can
 all listen on the same port; outbound traffic goes through a
 [pasta](https://passt.top) process per fork (package `passt`). A session keeps
-the mode it was created with. Private-mode forks can also be connected to each
-other across sessions; see [Connect Forks of Different Sessions](#41-connect-forks-of-different-sessions)
-and [Multi-Service Projects with Compose Files](#9-multi-service-projects-with-compose-files).
-Where SELinux confines pasta (Fedora, for example), it cannot open Waypoint's
-network namespaces; `sudo ./setup check` detects this and prints a workaround.
+the mode it was created with.
 
 ### 1. Initialize Environment
 
@@ -447,35 +443,6 @@ sudo waypoint fork a1b2c3d4e5f6g7h8 checkpoint-name --id retry
 sudo waypoint exec a1b2c3d4e5f6g7h8 retry -- 'echo "Back at the saved state"'
 ```
 
-#### 4.1. Connect Forks of Different Sessions
-
-In `private` network mode, `--attach <fabric-netns>=<ipv4/prefix>` on `init --shell`,
-`build`, or `fork` also connects the new fork, through a veth pair, to the bridge
-`br0` in a *fabric*: a network namespace you create and own. Forks attached to one
-fabric reach each other directly at their fabric addresses, so a TCP connection
-between them is part of each fork's checkpointed state. Give every copy of a fork
-the same address on its own fabric, and the connections restore in every copy:
-
-```bash
-# One fabric per copy of the system; addresses repeat across fabrics.
-sudo ip netns add fab-main && sudo ip -n fab-main link add br0 type bridge && sudo ip -n fab-main link set br0 up
-sudo env WAYPOINT_NETWORK=private waypoint init ./web-rootfs --shell --attach /run/netns/fab-main=10.89.0.2/24
-sudo env WAYPOINT_NETWORK=private waypoint init ./db-rootfs --shell --attach /run/netns/fab-main=10.89.0.3/24
-# ... start db, connect web to 10.89.0.3, snapshot both mains to checkpoint G ...
-sudo ip netns add fab-r1 && sudo ip -n fab-r1 link add br0 type bridge && sudo ip -n fab-r1 link set br0 up
-sudo waypoint fork <web-session> G --id r1 --attach /run/netns/fab-r1=10.89.0.2/24
-sudo waypoint fork <db-session> G --id r1 --attach /run/netns/fab-r1=10.89.0.3/24
-```
-
-The fabric's owner assigns addresses and keeps them unique on each fabric; one
-fork per `--attach`, so `--n` cannot be combined with it. The fabric subnet must
-not overlap the host's networks, which pasta copies into every fork. To snapshot
-connected forks consistently, stop traffic on the fabric's bridge (for example
-with an nft `bridge` drop rule) while their snapshots run; TCP retransmits what was
-dropped, though traffic can stall for a few seconds afterwards. Destroy, park,
-suspend, and cleanup remove a fork from its fabric; the fabric itself is never
-touched. `scripts/test-fabric.sh` walks the whole flow.
-
 ### 5. List Available Sessions, Checkpoints, and Forks
 
 ```bash
@@ -524,61 +491,6 @@ If this basic version of the cleanup command fails, **waypoint** will automatica
 - `--force` to forcefully remove and unmount all related resources.
 
 For debugging, set `preserve_session_on_cleanup` to `true` in the config file, or set `WAYPOINT_PRESERVE_SESSION_ON_CLEANUP=true`. Cleanup will still stop processes and unmount resources, but it will keep the session directory and session registry entry for inspection.
-
-### 9. Multi-Service Projects with Compose Files
-
-`waypoint compose` runs a compose file as a *project*: one session per service,
-all in `private` network mode, connected by a project network on which each
-service is reachable by its name. A whole project is checkpointed and forked as
-one unit, and connections between its services survive both:
-
-```bash
-cd my-project                    # holds compose.yaml
-sudo waypoint compose up         # or: up -f FILE [-f OVERRIDE] -p NAME
-sudo waypoint compose exec my-project main web -- 'curl -s http://api:8000/health'
-sudo waypoint compose checkpoint my-project ready
-sudo waypoint compose fork my-project ready --n 4      # prints four replica IDs
-sudo waypoint compose exec my-project r-1a2b3c4d web -- 'run-episode'
-sudo waypoint compose snapshot my-project r-1a2b3c4d step-1 [--park]
-sudo waypoint compose list my-project [--json]
-sudo waypoint compose destroy my-project r-1a2b3c4d
-sudo waypoint compose suspend my-project               # end all replicas, keep checkpoints
-sudo waypoint compose cleanup my-project [--force]
-```
-
-- A **replica** is one live copy of the whole project: the fork of the same
-  name in every service's session. `up` starts replica `main`; `fork` creates
-  more from a group checkpoint. Each replica has its own network, and every
-  replica gives each service the same address, so a forked service still finds
-  the connections it had.
-- A **group checkpoint** is a checkpoint of the same name in every service's
-  session. While it is taken, traffic between the replica's services is held
-  back, so the services' snapshots agree on what was sent and received; TCP
-  retransmits what was held, and traffic may pause for about a second after.
-  Connections to the outside world (through pasta) are not preserved by a fork.
-- The member sessions are ordinary sessions (`compose list` shows their IDs), so
-  `waypoint exec`, `cp`, `info`, `list`, `diff`, and `blame` work on them directly. Commands that
-  change forks, checkpoints, or the session itself (`fork`, `checkpoint`,
-  `snapshot`, `destroy`, `suspend`, `cleanup`) refuse a member session, as does
-  `--attach` onto a project's fabric: change a project through `compose`, so
-  that its services stay in step. (A lone fork of one service could not restore
-  its connections, and one attached to a live replica's fabric would collide
-  with that replica's addresses.)
-
-Supported compose settings: `image`, `build` (`context`, `dockerfile`, `args`,
-`target`), `command`, `entrypoint` (with the image's `ENTRYPOINT`/`CMD` as
-defaults, as in Docker), `environment` (and `env_file`), `working_dir`, and
-`depends_on` (start order only). Interpolation, `.env`, overrides, `extends`,
-and profiles are handled by [compose-go](https://github.com/compose-spec/compose-go).
-Each service's command runs as a background job of its persistent shell, with
-output in `/.waypoint/service.log`; its hostname is the service name. Other
-settings (`ports`, `volumes`, `healthcheck`, `restart`, extra networks,
-resource limits, ...) are reported as warnings and ignored. Two extensions:
-`x-waypoint-rootfs: <dir>` on a service uses a directory as its rootfs, as for
-`init`, instead of an image; `x-waypoint-subnet: <cidr>` at the top level sets
-the project subnet (default `10.89.0.0/24`), which must not overlap the host's
-networks. Go 1.24+ programs listen with MPTCP by default, which CRIU cannot
-checkpoint; set `GODEBUG=multipathtcp=0` in their `environment`.
 
 ## Demo 🎥
 
@@ -699,8 +611,7 @@ sudo waypoint cleanup abc123def456
         └── work/                   # Canonical merged mountpoint (per-fork)
 
 /custom/path/waypoint-sessions-info/ # Configured global session registry
-    ├── abc123def456.json           # "SessionInfo" for the session above
-    └── groups/my-project/          # waypoint compose: project, replica, and checkpoint records
+    └── abc123def456.json           # "SessionInfo" for the session above
 ```
 
 The merged `work/` path is mounted separately in each fork's namespace. The shell
