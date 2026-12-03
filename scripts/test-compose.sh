@@ -10,6 +10,10 @@
 # so a broken connection stays visible; each replica's db answers with its
 # own /id, so a replica can only be served by its own copy.
 #
+# With buildah, a second project then builds two services from one context
+# with different Dockerfiles, RACE_N times (default 5): the builds run in
+# parallel, and each service must get its own image's files, ENV and CMD.
+#
 # Requires root, criu, pasta (package passt), and Go unless WAYPOINT_BIN,
 # BASH_INIT_BIN and FABRIC_PEER_BIN are given; buildah optionally. K sets the
 # replica count (default 3, at least 3). If SELinux confines pasta (see
@@ -24,6 +28,7 @@ WORK="$(mktemp -d /tmp/wpcmp.XXXXXX)"
 ROOTFS="$WORK/project/rootfs"
 BIN="$WORK/bin"
 K="${K:-3}"
+RACE_N="${RACE_N:-5}"
 P="wpt$(basename "$WORK" | cut -d. -f2 | tr 'A-Z' 'a-z')"
 CURRENT_SECTION="startup"
 COMPLETED=0
@@ -47,10 +52,16 @@ cleanup() {
     printf '\n\033[0;31m!! aborted during "%s"\033[0m\n' "$CURRENT_SECTION"
     "$W" compose cleanup "$P" --force >/dev/null 2>&1 || true
     "$W" compose cleanup "${P}x" --force >/dev/null 2>&1 || true
+    for i in $(seq "$RACE_N"); do "$W" compose cleanup "${P}b$i" --force >/dev/null 2>&1 || true; done
+  fi
+  # The race section's images: its context's name is unique to this run.
+  if command -v buildah >/dev/null; then
+    buildah images --format '{{.Name}}:{{.Tag}}' 2>/dev/null | grep "^localhost/waypoint_${P}-race:" |
+      while read -r img; do buildah rmi "$img" >/dev/null 2>&1 || true; done
   fi
   rm -rf "$WORK"
   printf '\n%d passed, %d failed, %d skipped\n' "$PASS" "$FAIL" "$SKIP"
-  [ "$FAIL" -eq 0 ] && [ "$COMPLETED" -eq 1 ]
+  [ "$FAIL" -eq 0 ] && [ "$COMPLETED" -eq 1 ] || exit 1
 }
 trap cleanup EXIT
 
@@ -278,7 +289,49 @@ flowing w1
 check_replica w1
 
 # ---------------------------------------------------------------------------
-say "6. cleanup leaves nothing behind"
+say "6. parallel builds from one context get their own images"
+# ---------------------------------------------------------------------------
+# up builds every service at once. Two builds of one context must not share
+# an image name, or one service ends up with the other's rootfs and config.
+if [ "$BUILT" = 1 ]; then
+  RACE="$WORK/${P}-race"
+  mkdir -p "$RACE"; cp -a "$ROOTFS" "$RACE/rootfs"
+  echo AAA >"$RACE/a.txt"; echo BBB >"$RACE/b.txt"
+  for s in a b; do
+    cat >"$RACE/$s.Dockerfile" <<EOF
+FROM scratch
+COPY rootfs/ /
+COPY $s.txt /marker
+ENV WHO=$s
+CMD ["/bin/bash", "-c", "echo $s > /tmp/cmd"]
+EOF
+  done
+  printf 'services:\n  a:\n    build: {context: ., dockerfile: a.Dockerfile}\n  b:\n    build: {context: ., dockerfile: b.Dockerfile}\n' >"$RACE/compose.yaml"
+  for i in $(seq "$RACE_N"); do
+    RP="${P}b$i"
+    if ! RACE_OUT="$( (cd "$RACE" && "$W" compose up -p "$RP" --quiet) 2>&1)"; then
+      bad "run $i: up failed: $RACE_OUT"; continue
+    fi
+    for s in a b; do
+      want="$(cat "$RACE/$s.txt") $s $s"
+      # The CMD runs in the background; wait for it to write /tmp/cmd. The
+      # shell may follow the line with the job's "Done" notice.
+      for t in $(seq 50); do
+        got="$(wc_ exec "$RP" main "$s" -- 'echo "$(cat /marker) $WHO $(cat /tmp/cmd 2>/dev/null)"' | head -1)"
+        [ "$(wc -w <<<"$got")" -ge 3 ] && break
+        sleep 0.1
+      done
+      check "run $i: $s has its own marker, ENV and CMD ($got)" [ "$got" = "$want" ]
+    done
+    check "run $i: cleanup" wc_ cleanup "$RP"
+  done
+  check "the race projects are gone" bash -c "! '$W' compose list | grep -q '^${P}b'"
+else
+  skip "buildah not installed: no parallel builds to check"
+fi
+
+# ---------------------------------------------------------------------------
+say "7. cleanup leaves nothing behind"
 # ---------------------------------------------------------------------------
 SESSIONS="$(wc_ list "$P" --json | python3 -c 'import json,sys; print(" ".join(s["session_id"] for s in json.load(sys.stdin)["project"]["services"]))')"
 check "cleanup" wc_ cleanup "$P"

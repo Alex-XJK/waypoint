@@ -6,6 +6,7 @@ package waypoint
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha1"
 	"debug/elf"
 	"encoding/hex"
@@ -79,9 +80,9 @@ func (m *Manager) BuildEnvironmentFrom(spec BuildSpec, quiet bool) (string, int,
 // separator, nor contain other characters — a trailing "_" or an uppercase
 // letter (e.g. a tempfile.mkdtemp dir like "img3_4l96kk1_") otherwise yields
 // "invalid reference format". We lowercase, collapse every run of disallowed
-// characters into a single "-", and trim trailing separators. If nothing
-// usable remains, we fall back to a short hash so the result is always a
-// valid, deterministic component.
+// characters into a single "-", cut the result to maxImageRefComponent, and
+// trim trailing separators. If nothing usable remains, we fall back to a
+// short hash so the result is always a valid, deterministic component.
 func imageRefComponent(s string) string {
 	var b strings.Builder
 	sep := true // start "after a separator" so leading junk is dropped
@@ -96,12 +97,41 @@ func imageRefComponent(s string) string {
 			sep = true
 		}
 	}
-	out := strings.TrimRight(b.String(), "-")
+	out := b.String()
+	if len(out) > maxImageRefComponent {
+		out = out[:maxImageRefComponent]
+	}
+	out = strings.TrimRight(out, "-")
 	if out == "" {
 		sum := sha1.Sum([]byte(s))
 		return hex.EncodeToString(sum[:])[:12]
 	}
 	return out
+}
+
+// maxImageRefComponent bounds imageRefComponent, keeping a build's image name
+// well inside the 255-character limit on a reference's name.
+const maxImageRefComponent = 128
+
+// buildImageName returns the name a build of context is tagged with,
+// "waypoint_<context>:<unix seconds>-<nonce in hex>". Builds run concurrently
+// -- compose up builds every service at once, and separate CLI processes may
+// build the same context -- and a build reads its image back by this name, so
+// the nonce makes it unique: without it, two builds of one context (or of
+// contexts with the same basename) in the same second share a name, and each
+// gets whichever image took it last.
+func buildImageName(context string, now time.Time, nonce []byte) string {
+	return fmt.Sprintf("waypoint_%s:%d-%s", imageRefComponent(filepath.Base(context)), now.Unix(), hex.EncodeToString(nonce))
+}
+
+// newBuildImageName is buildImageName with the current time and a fresh
+// random nonce.
+func newBuildImageName(context string) (string, error) {
+	nonce := make([]byte, 6)
+	if _, err := rand.Read(nonce); err != nil {
+		return "", fmt.Errorf("image name nonce: %w", err)
+	}
+	return buildImageName(context, time.Now(), nonce), nil
 }
 
 func BuildFromDockerfile(dockerfileDir, workspaceDir string, quiet bool, cfg *ImageConfig) error {
@@ -144,7 +174,10 @@ func buildahBudArgs(spec BuildSpec, imageTag string) []string {
 // BuildImage builds spec with buildah and copies the image's rootfs into
 // workspaceDir; cfg, if set, receives the image's runtime configuration.
 func BuildImage(spec BuildSpec, workspaceDir string, quiet bool, cfg *ImageConfig) error {
-	imageTag := fmt.Sprintf("waypoint_%s:%d", imageRefComponent(filepath.Base(spec.Context)), time.Now().Unix())
+	imageTag, err := newBuildImageName(spec.Context)
+	if err != nil {
+		return err
+	}
 
 	run := func(cmd *exec.Cmd, capture bool) (string, error) {
 		var stdout bytes.Buffer
