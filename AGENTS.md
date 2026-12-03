@@ -61,7 +61,10 @@ sources disagree, especially namespace and platform assumptions.
 | `pkg/waypoint/manager.go`, `config.go` | Session registry, paths, configuration, cross-process locks, and atomic record writes. |
 | `pkg/waypoint/checkpoint.go`, `fork.go` | Checkpoint DAG, live fork lifecycle, materialization, snapshotting, and exec client. |
 | `pkg/waypoint/build.go`, `overlay.go`, `criu.go` | Rootfs staging/Buildah builds, shell startup, OverlayFS, and CRIU orchestration. |
+| `pkg/waypoint/netns.go`, `fabric.go`, `guest.go` | Private network mode (per-fork netns + pasta), fabric attachment, and guest options. |
+| `pkg/group/`, `pkg/compose/`, `cmd/waypoint/compose.go` | Compose projects: the multi-session coordinator, compose-file translation (the only compose-go importer), and its CLI. |
 | `pkg/waypoint/copy.go`, `inspect.go`, `cleanup.go` | Fork-aware file transfer, runtime inspection, and process/mount teardown. |
+| `pkg/waypoint/diff.go`, `diffshell.go`, `blame.go` | Read-only checkpoint comparison (`diff`) and per-path history (`blame`). |
 | `pkg/waypoint/imagestore.go`, `chain.go`, `criustats.go` | Optional tmpfs image storage/flush, the full-or-incremental dump decision, and phase timing. |
 | `cmd/bash-init/` | Namespace init and persistent shell supervisor; exec protocol server. |
 | `contrib/bash-completion/`, `scripts/` | Bash completion and executable validation workflows. |
@@ -106,14 +109,16 @@ The command dispatch in `cmd/waypoint/main.go` and copy parser in
 `cmd/waypoint/copy.go` define the supported syntax. Common forms are:
 
 ```text
-waypoint init <rootfs-directory> [--quiet] [--shell]
-waypoint build <dockerfile-directory> [--quiet]
+waypoint init <rootfs-directory> [--quiet] [--shell] [--attach NETNS=ADDR]
+waypoint build <dockerfile-directory> [--quiet] [--attach NETNS=ADDR]
 waypoint checkpoint <session> <checkpoint-id>
-waypoint fork <session> <checkpoint-id> [--id ID] [--n K]
+waypoint fork <session> <checkpoint-id> [--id ID] [--n K] [--attach NETNS=ADDR]
 waypoint exec <session> <fork-id> -- <command>
 waypoint cp <session> <host-path> <fork-id>:/<path>
 waypoint cp <session> <fork-id>:/<path> <host-path>
 waypoint snapshot <session> <fork-id> <checkpoint-id> [--park]
+waypoint diff <session> <checkpoint-id> <checkpoint-id> [--dir D]
+waypoint blame <session> <checkpoint-id> <path>
 waypoint destroy <session> <fork-id>
 waypoint list
 waypoint list <session> [--json]
@@ -121,7 +126,25 @@ waypoint info [session [checkpoint-id]]
 waypoint suspend <session>
 waypoint cleanup <session> [--force]
 waypoint version
+waypoint compose up [-f FILE]... [-p NAME] [--quiet]
+waypoint compose checkpoint <project> <checkpoint-id>
+waypoint compose snapshot <project> <replica> <checkpoint-id> [--park]
+waypoint compose fork <project> <checkpoint-id> [--id ID] [--n K]
+waypoint compose exec <project> <replica> <service> -- <command>
+waypoint compose destroy <project> <replica>
+waypoint compose suspend <project>
+waypoint compose list [project] [--json]
+waypoint compose cleanup <project> [--force]
 ```
+
+A compose project's state is its member sessions plus small records under the
+session registry (`groups/<project>/`); keep replica changes going through
+`pkg/group` so members stay in step, and keep compose-go out of every package
+but `pkg/compose`. The session commands that mutate forks, checkpoints, or
+session lifetime refuse a live project's member sessions and `--attach` onto a
+project fabric; new mutating session commands should load through the same
+guard (`loadStandaloneSession`). `exec`, `cp`, and the read-only `list`, `info`,
+`diff`, and `blame` work on member sessions and load them directly.
 
 `checkpoint` snapshots `main`; `snapshot` selects a fork. `main` cannot be parked.
 `destroy` removes a selected fork; session teardown uses `suspend` or `cleanup`.
@@ -224,6 +247,13 @@ Choose validation for the affected behavior:
 - For changes to private network mode, also run `sudo ./scripts/test-private-network.sh`
   (per-fork ports, egress through pasta, and namespace lifecycle across snapshot,
   park, destroy, suspend, and cleanup).
+- For changes to `pkg/group`, `pkg/compose`, the compose CLI, or guest options,
+  also run `sudo ./scripts/test-compose.sh` (a two-service project: name
+  resolution, guest config, an optional Buildah build, group checkpoints,
+  forks, park, destroy, suspend, cleanup, and connection survival).
+- For changes to fabric attachment, also run `sudo ./scripts/test-fabric.sh`
+  (TCP connections between attached forks of two sessions across snapshot,
+  fork, park, suspend, and cleanup; refusals; fabric ports removed on release).
 - For changes to restore, also run
   `sudo ./scripts/test-ns-last-pid.sh` (new pids after checkpoint, fork, and a
   second-generation fork stay above the restored tree's).
@@ -304,3 +334,13 @@ next one.
   `scripts/demo.sh` is now `scripts/test-basic.sh`, `scripts/benchmark.sh` is
   `scripts/bench-basic.sh` and `scripts/membench.sh` is `scripts/bench-memory.sh`.
   The README still names `scripts/demo.sh` and `scripts/benchmark.sh`.
+- **Compose and fabric attachment.** `--attach`, `waypoint compose`, guest options,
+  the member-session guard, and the `setup check` pasta test are not yet in the
+  public documents. Draft text from before this rule is in commit `d9fb8e8`:
+  - README (`git show d9fb8e8:README.md`): section 4.1, "Connect Forks of Different
+    Sessions", and section 9, "Multi-Service Projects with Compose Files". Also its
+    pointer to both from the private-mode paragraph, and `groups/<project>/` in the
+    session-registry tree.
+  - CHANGELOG: the `Unreleased` entries.
+  - INSTALL: a paragraph under the `private` mode requirements on SELinux-confined
+    pasta and the unconfined-copy workaround that `setup check` prints.

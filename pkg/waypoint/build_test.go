@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 )
 
 // nameComponent mirrors the canonical Docker/buildah image-reference
@@ -110,6 +111,57 @@ func TestUnattendedEnvCoversInteractiveTooling(t *testing.T) {
 	} {
 		if !present[key] {
 			t.Errorf("unattended environment lost %s", key)
+		}
+	}
+}
+
+// imageName mirrors a full "name:tag" reference as buildImageName makes it:
+// a single-component name and a tag of word characters, '.' and '-'.
+var imageName = regexp.MustCompile(`^waypoint_[a-z0-9]+(?:(?:[._]|__|[-]+)[a-z0-9]+)*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
+
+func TestBuildImageName(t *testing.T) {
+	now := time.Unix(1796338234, 0)
+	got := buildImageName("/src/My_App", now, []byte{0xde, 0xad, 0xbe, 0xef, 0x00, 0x01})
+	if want := "waypoint_my-app:1796338234-deadbeef0001"; got != want {
+		t.Fatalf("buildImageName = %q, want %q", got, want)
+	}
+
+	// Two builds of one context in the same second, and builds of two
+	// contexts with the same basename, must not share a name.
+	a := buildImageName("/src/app", now, []byte{1, 2, 3, 4, 5, 6})
+	b := buildImageName("/src/app", now, []byte{6, 5, 4, 3, 2, 1})
+	c := buildImageName("/web/app", now, []byte{9, 9, 9, 9, 9, 9})
+	if a == b || a == c || b == c {
+		t.Fatalf("names collide: %q %q %q", a, b, c)
+	}
+
+	// A basename at the filesystem's 255-byte limit stays a valid reference
+	// within the 255-character name limit, even when cut at a separator.
+	long := strings.Repeat("a", maxImageRefComponent-1) + "_" + strings.Repeat("b", 255-maxImageRefComponent)
+	name := buildImageName("/src/"+long, now, make([]byte, 6))
+	if repo, _, _ := strings.Cut(name, ":"); len("localhost/"+repo) > 255 {
+		t.Fatalf("name %q is longer than a reference allows", repo)
+	}
+	for _, n := range []string{got, a, name} {
+		if !imageName.MatchString(n) {
+			t.Fatalf("%q is not a valid image reference", n)
+		}
+	}
+}
+
+func TestNewBuildImageNameIsUnique(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		name, err := newBuildImageName("/ctx/app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[name] {
+			t.Fatalf("%q was made twice", name)
+		}
+		seen[name] = true
+		if !imageName.MatchString(name) {
+			t.Fatalf("%q is not a valid image reference", name)
 		}
 	}
 }
