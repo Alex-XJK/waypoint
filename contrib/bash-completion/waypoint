@@ -331,8 +331,8 @@ _waypoint()
 
     if (( cword == 1 )); then
         _waypoint_complete_words "$cur" \
-            init build checkpoint fork exec cp snapshot create fork-exec \
-            destroy list suspend cleanup info compose version --version -v
+            init build checkpoint fork exec cp diff blame snapshot create \
+            fork-exec destroy list suspend cleanup info compose version --version -v
         return
     fi
     if [[ "$command" == compose ]]; then
@@ -376,7 +376,7 @@ _waypoint()
             fi
             return
             ;;
-        checkpoint|create|fork|exec|fork-exec|cp|destroy|list|suspend|cleanup|info)
+        checkpoint|create|fork|exec|fork-exec|cp|diff|blame|destroy|list|suspend|cleanup|info)
             if (( cword == 2 )); then
                 _waypoint_complete_sessions "$cur"
                 return
@@ -427,6 +427,19 @@ _waypoint()
                 _waypoint_complete_copy "$cur" "${words[2]}"
             elif (( cword == 4 )); then
                 _waypoint_complete_copy "$cur" "${words[2]}" "${words[3]}"
+            fi
+            ;;
+        diff)
+            if (( cword == 3 || cword == 4 )); then
+                _waypoint_complete_checkpoints "$cur" "${words[2]}"
+            elif (( cword == 5 )); then
+                _waypoint_complete_words "$cur" --dir
+            fi
+            ;;
+        blame)
+            # The path is inside the environment and stays user-supplied.
+            if (( cword == 3 )); then
+                _waypoint_complete_checkpoints "$cur" "${words[2]}"
             fi
             ;;
         list)

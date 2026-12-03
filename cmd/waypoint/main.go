@@ -18,7 +18,7 @@ import (
 	"github.com/Alex-XJK/waypoint/pkg/waypoint"
 )
 
-var Version = "v0.7.1"
+var Version = "v0.8.1-dev"
 
 // printExecResult writes the command output to stdout and exits with the
 // command's own exit code.
@@ -33,6 +33,14 @@ func printExecResult(result *waypoint.ExecResult) {
 	if result.ExitCode != 0 {
 		os.Exit(result.ExitCode)
 	}
+}
+
+// chainTokens is the image chain part of a checkpoint's phases line.
+func chainTokens(c *waypoint.ChainInfo) string {
+	if c == nil {
+		return ""
+	}
+	return " " + c.String()
 }
 
 // execUsage is the usage line for `exec`.
@@ -193,6 +201,8 @@ func main() {
 		fmt.Println("  fork <session> <checkpoint-id> [--id ID] [--n K] [--attach NS=ADDR] - Materialize live fork(s)")
 		fmt.Println("  exec <session> <fork-id> -- '<command>'      - Run one bash command line in a fork")
 		fmt.Println("  cp <session> <source> <destination>          - Copy host path <-> fork-id:/path")
+		fmt.Println("  diff <session> <checkpoint-id> <checkpoint-id> [--dir D] - Show diff between two checkpoints (--dir: restrict to directory D)")
+		fmt.Println("  blame <session> <checkpoint-id> <path> 		- Blame a path from a checkpoint through its ancestors")
 		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
 		fmt.Println("  create <session> <checkpoint-id>             - Legacy alias for checkpoint")
 		fmt.Println("  fork-exec <session> <fork-id> <command>      - Legacy alias for exec")
@@ -209,11 +219,6 @@ func main() {
 	}
 
 	switch os.Args[1] {
-	case "__waypoint_criu_action":
-		if err := waypoint.RunCriuAction(); err != nil {
-			fmt.Fprintf(os.Stderr, "criu action hook: %v\n", err)
-		}
-		return
 	case "__waypoint_restore_fork_child":
 		if err := waypoint.RunForkRestoreChildFromArgs(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -341,17 +346,17 @@ func main() {
 
 		overlayPath, bashPid, err := manager.BuildEnvironment(dockerfileDir, quiet)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Error building sandbox image: %v\n", err)
+			fmt.Fprintf(os.Stderr, "Error building image: %v\n", err)
 			os.Exit(1)
 		}
 
 		if quiet {
 			fmt.Printf("%s,%s,%d\n", sessionID, overlayPath, bashPid)
 		} else {
-			fmt.Printf("Sandbox environment built successfully!\n")
+			fmt.Printf("Environment built successfully!\n")
 			fmt.Printf("Session ID: %s\n", sessionID)
 			fmt.Printf("Work in this directory: %s\n", overlayPath)
-			fmt.Printf("Sandbox bash PID: %d\n", bashPid)
+			fmt.Printf("Shell PID: %d\n", bashPid)
 			fmt.Printf("\nSave the session ID for future operations!\n")
 		}
 
@@ -372,7 +377,7 @@ func main() {
 		}
 		fmt.Printf("Checkpoint '%s' created successfully\n", checkpointID)
 		if ckpt.Metadata != nil && ckpt.Metadata.Snapshot != nil {
-			fmt.Printf("phases %s\n", ckpt.Metadata.Snapshot)
+			fmt.Printf("phases %s%s\n", ckpt.Metadata.Snapshot, chainTokens(ckpt.Metadata.Chain))
 		}
 
 	case "fork":
@@ -517,7 +522,7 @@ func main() {
 			fmt.Printf("Fork '%s' snapshotted as checkpoint '%s'\n", forkID, checkpointID)
 		}
 		if ckpt.Metadata != nil && ckpt.Metadata.Snapshot != nil {
-			fmt.Printf("phases %s\n", ckpt.Metadata.Snapshot)
+			fmt.Printf("phases %s%s\n", ckpt.Metadata.Snapshot, chainTokens(ckpt.Metadata.Chain))
 		}
 
 	case "exec":
@@ -660,6 +665,60 @@ func main() {
 	case "cp":
 		if err := runCopy(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "Error copying: %v\n", err)
+			os.Exit(1)
+		}
+
+	case "diff":
+		if len(os.Args) < 5 {
+			fmt.Println("Usage: diff <session> <checkpoint-id> <checkpoint-id> [--dir D]")
+			os.Exit(1)
+		}
+		sessionID := os.Args[2]
+		ckptIDFirst := os.Args[3]
+		ckptIDSecond := os.Args[4]
+		targetDir := ""
+
+		// TODO: prevent duplicate of same flag? eg. --dir app --dir home (list/fork don't handle this either)
+		for i := 5; i < len(os.Args); i++ {
+			switch os.Args[i] {
+			case "--dir":
+				if i+1 >= len(os.Args) {
+					fmt.Println("Error: --dir requires a value")
+					os.Exit(1)
+				}
+				targetDir = os.Args[i+1]
+				i++
+			default:
+				fmt.Printf("Error: unknown flag: %s\n", os.Args[i])
+				os.Exit(1)
+			}
+		}
+
+		manager, err := waypoint.LoadManager(sessionID)
+		if err != nil {
+			fmt.Printf("Error loading session: %v\n", err)
+			os.Exit(1)
+		}
+		if err := manager.PrintDiff(ckptIDFirst, ckptIDSecond, targetDir); err != nil {
+			fmt.Printf("Error on diff: %v\n", err)
+			os.Exit(1)
+		}
+
+	case "blame":
+		if len(os.Args) < 5 {
+			fmt.Println("Usage: blame <session> <checkpoint-id> <path>")
+			os.Exit(1)
+		}
+		sessionID := os.Args[2]
+		ckptID := os.Args[3]
+		path := os.Args[4]
+		manager, err := waypoint.LoadManager(sessionID)
+		if err != nil {
+			fmt.Printf("Error loading session: %v\n", err)
+			os.Exit(1)
+		}
+		if err := manager.PrintBlame(ckptID, path); err != nil {
+			fmt.Printf("Error on blame: %v\n", err)
 			os.Exit(1)
 		}
 

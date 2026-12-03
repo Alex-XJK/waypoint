@@ -87,9 +87,14 @@ Two binaries, one library:
   tracked back to its source) and `LoadConfigInfo` / `ConfigInfo` for the
   `info` command. Knobs: sessions dir, bash_init path,
   `preserve_session_on_cleanup`, `tmpfs_images` + `tmpfs_images_dir` (see
-  `imagestore.go`), and `phase_stats` (see `criustats.go`).
+  `imagestore.go`), `incremental_dumps` (parent-chained CRIU images; off
+  while `tmpfs_images` is on) with `full_dump_ratio` and `max_chain_sets`
+  (see `chain.go`), `phase_stats` (see `criustats.go`), and
+  `waypoint_log_level` (criu's `-v` for every dump and restore, default 2; the
+  restore helper child resolves it again with `loadConfig`).
 - `checkpoint.go` — immutable checkpoints: `Metadata` (checkpoint record:
-  `ParentID`, `LayerIDs`, `PID`, `Status`) and its JSON persistence, plus the
+  `ParentID`, `LayerIDs`, `PID`, `Status`, and with `incremental_dumps` the
+  `Chain` record) and its JSON persistence, plus the
   `Materializer` interface + `CRIUMaterializer`:
   - `Materialize` — checkpoint -> new live fork (allocate record under the
     session lock, then restore under the fork lock).
@@ -110,11 +115,15 @@ Two binaries, one library:
   so CRIU treats the overlay as externally managed); and the restore side —
   `runRestoreHelper` / `RunForkRestoreChildFromArgs` / `restoreForkChild`
   re-exec into fresh mount/IPC namespaces, mount this fork's overlay at
-  the canonical path, and `criu restore` the image. A fork with its own network
-  namespace is dumped with that namespace marked external and restored into it
-  with `--inherit-fd`. Host compatibility (criu present, recent enough, kernel
-  features, the ARM64 PAC / CRIU-4.0 rule) is validated out of band by
-  `./setup check`, not at runtime.
+  the canonical path, and `criu restore` the image. With `incremental_dumps`,
+  the restore adds `--track-mem --next-images-dir` so that the fork's next dump
+  can be incremental, and that dump names the set as `--prev-images-dir` (see
+  `chain.go`). A fork with its own network namespace is dumped with that
+  namespace marked external and restored into it with `--inherit-fd`. Waypoint
+  requires the `waypoint` branch of our CRIU fork (README, Install CRIU); host
+  compatibility (criu present, recent enough, kernel features, the ARM64 PAC /
+  CRIU-4.0 rule) is validated out of band by `./setup check`, and nothing at
+  runtime detects another build.
 - `fabric.go` — fabric attachment (see [Fabric attachment](#fabric-attachment)):
   `NetworkAttachment`, `CheckNetworkAttachment`, `AttachMain`, the veth
   attach/detach, fabric creation and barrier, and a minimal rtnetlink client
@@ -138,6 +147,22 @@ Two binaries, one library:
   copy the images to `checkpoints/<ckpt>/criu.disk` in the background and
   atomically repoint the symlink; an images `flock` keeps restores and the
   flusher from racing. With the flag off, `criu` is a plain directory.
+- `chain.go` — the full-or-incremental decision (`incremental_dumps` only).
+  Every checkpoint carries a `ChainInfo`: its place in its memory-image chain
+  (`Sets` image sets back to the chain's `Root`), what its dump cost (from
+  `stats-dump`), and the `DumpDecision` that produced it. Before dumping a fork
+  whose restore left a parent image set, `decideFullDump` walks the base
+  checkpoint's chain back to its full dump and prices every link: restore time
+  above the root's, per page, from the `restore-stats.jsonl` that `recordRestore`
+  appends on each restore, plus dump time above the chain's first incremental
+  dump. `replacementStat` fits those per-link costs as a line and calls for a
+  full dump once one more link would cost more than the chain's average per
+  snapshot, with `full_dump_ratio` times the estimated extra time of a full dump
+  counted in — the measured full-dump rate (`full-dump-rate.json` of the session,
+  else `.full-dump-rate.json` of the sessions dir, else the session's first dump)
+  times the base's pages. `max_chain_sets` caps the chain, and a base without a
+  chain record gets a full dump. `recordFullDump` updates the rates after each
+  full dump.
 - `criustats.go` — the `phase_stats` instrumentation: `RestoreBreakdown` /
   `SnapshotBreakdown` (persisted in fork.json / checkpoint metadata, printed
   as flat `key_ms=` tokens) and a minimal protobuf-varint parser for CRIU's
@@ -173,6 +198,16 @@ Two binaries, one library:
     upper/                  sealed, immutable filesystem delta
     criu/                   CRIU memory image (+ dump.log); with tmpfs_images
                               a symlink (tmpfs first, criu.disk/ once flushed)
+    next/<fork>-<rand>/     incremental_dumps only: the page-less image set a
+                              restore from this checkpoint wrote; the fork's
+                              next dump is taken against it, and Waypoint's
+                              CRIU links that dump's parent past it to this
+                              checkpoint's criu/. Removed with the session,
+                              not by destroy
+    restore-stats.jsonl     incremental_dumps only: one line per restore from
+                              this checkpoint (criu restore time, pages)
+  full-dump-rate.json       incremental_dumps only: the session's measured
+                              time per page of a full dump (chain.go)
   forks/<fork>/
     fork.json               live fork record
     upper/                  this fork's private CoW layer; contains the socket
@@ -185,6 +220,8 @@ Two binaries, one library:
     session.lock            session-wide flock
     fork-<fork>.lock        stable per-fork flock
 
+/tmp/waypoint-sessions/.full-dump-rate.json  the same rate for every session
+                                             in the sessions dir
 /tmp/waypoint-sessions-info/<session>.json   global registry (find a session)
 /tmp/waypoint-sessions-info/groups/<project>/  compose project: group.json,
                                                replicas/, checkpoints/, locks/
@@ -353,7 +390,9 @@ which is just step 3, so the revived fork gets a new private upper on chain
 - **`checkpoints/<id>/upper` is written exactly once** — by the rename that
   sealed it. After that it only ever appears on the read-only side of
   overlay mounts. Deleting a checkpoint that others chain on would corrupt
-  every descendant, which is why nodes are immutable DAG entries.
+  every descendant — and, with `incremental_dumps`, every memory image that
+  references its `criu/` as a parent — which is why nodes are immutable DAG
+  entries.
 - **A fork's cost is its delta.** `forks/<id>/upper` is created empty on every
   fork *and* after every snapshot, then receives private runtime writes such as
   the restored socket; history lives in the sealed layers.
@@ -476,7 +515,15 @@ the same address and the same peer in any replica forked from it.
   from the claim to the last record write, so an interrupt cannot leave the
   replica behind its barrier. A failure before any member began the
   checkpoint (no member holds a record of it) changed nothing: the manifest
-  is removed and the replica stays `running`.
+  is removed and the replica stays `running`. With `incremental_dumps`, each
+  member's `snapshotFork` chooses full or incremental on its own: its
+  `--prev-images-dir` is the next-images set of that member's fork, under
+  that member's base checkpoint, so one group checkpoint can be a full dump
+  in one member and an incremental one in another. The pagemap scan runs
+  inside `snapshotFork`, so it too is behind the barrier and lengthens it.
+  The members dump concurrently, so their dump times in the host's
+  `.chain-costs.json` are measured under contention, and their concurrent
+  updates of that file can overwrite one another's sample.
 - **fork**: claim the replica IDs under the group lock, then per replica in
   parallel: create its fabric with the barrier raised, fork every member
   attached to it, lower the barrier. A replica that fails is torn down,
@@ -603,7 +650,7 @@ mount. **Never mount `devtmpfs` here.** It is a kernel-wide singleton
 superblock shared with the host's `/dev`; a private mount namespace isolates
 the mount table, not file contents, so mutations like the `/dev/ptmx` symlink
 swap would propagate to the host and break `forkpty(3)` for every unprivileged
-host process until reboot. `scripts/demo.sh` asserts host `/dev/ptmx` integrity
+host process until reboot. `scripts/test-basic.sh` asserts host `/dev/ptmx` integrity
 after every run to keep this invariant honest.
 
 ### `waypoint fork <session> A --id f1`

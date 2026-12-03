@@ -26,6 +26,20 @@ introducing a second state model or execution mechanism incidentally. For change
 limited to documentation or tests, summarize the content or coverage and validation;
 a separate architecture explanation is unnecessary.
 
+## Branches and releases
+
+`develop` is the integration branch and the base of every pull request; treat it as
+the project's working `main`. `main` holds releases only: the maintainer (Alex) opens
+the pull request from `develop` to `main` after reviewing and testing the changes and
+writing the release-facing text. Feature branches therefore leave `README.md`,
+`CHANGELOG.md`, `CITATION.cff`, `CONTRIBUTORS.md`, and `docs/INSTALL.md` to the
+release (`docs/architecture.md` and `docs/exec-protocol.md` change with the code
+they describe); notes that a later change must act on go in this file, and code a
+later release may re-enable is commented out rather than deleted. The version in
+`cmd/waypoint/main.go` carries a `-dev` suffix on `develop` (for example
+`v0.8.1-dev`) and drops it in the release pull request, which also updates
+`CHANGELOG.md` and `CITATION.cff`.
+
 ## Repository orientation
 
 Waypoint is a Linux tool for checkpointing and concurrently forking live process
@@ -50,7 +64,8 @@ sources disagree, especially namespace and platform assumptions.
 | `pkg/waypoint/netns.go`, `fabric.go`, `guest.go` | Private network mode (per-fork netns + pasta), fabric attachment, and guest options. |
 | `pkg/group/`, `pkg/compose/`, `cmd/waypoint/compose.go` | Compose projects: the multi-session coordinator, compose-file translation (the only compose-go importer), and its CLI. |
 | `pkg/waypoint/copy.go`, `inspect.go`, `cleanup.go` | Fork-aware file transfer, runtime inspection, and process/mount teardown. |
-| `pkg/waypoint/imagestore.go`, `criustats.go` | Optional tmpfs image storage/flush and phase timing. |
+| `pkg/waypoint/diff.go`, `diffshell.go`, `blame.go` | Read-only checkpoint comparison (`diff`) and per-path history (`blame`). |
+| `pkg/waypoint/imagestore.go`, `chain.go`, `criustats.go` | Optional tmpfs image storage/flush, the full-or-incremental dump decision, and phase timing. |
 | `cmd/bash-init/` | Namespace init and persistent shell supervisor; exec protocol server. |
 | `contrib/bash-completion/`, `scripts/` | Bash completion and executable validation workflows. |
 | `setup`, `Makefile`, `.github/workflows/` | Build/install/check entry points and CI/release automation. |
@@ -102,6 +117,8 @@ waypoint exec <session> <fork-id> -- <command>
 waypoint cp <session> <host-path> <fork-id>:/<path>
 waypoint cp <session> <fork-id>:/<path> <host-path>
 waypoint snapshot <session> <fork-id> <checkpoint-id> [--park]
+waypoint diff <session> <checkpoint-id> <checkpoint-id> [--dir D]
+waypoint blame <session> <checkpoint-id> <path>
 waypoint destroy <session> <fork-id>
 waypoint list
 waypoint list <session> [--json]
@@ -126,7 +143,8 @@ session registry (`groups/<project>/`); keep replica changes going through
 but `pkg/compose`. The session commands that mutate forks, checkpoints, or
 session lifetime refuse a live project's member sessions and `--attach` onto a
 project fabric; new mutating session commands should load through the same
-guard (`loadStandaloneSession`).
+guard (`loadStandaloneSession`). `exec`, `cp`, and the read-only `list`, `info`,
+`diff`, and `blame` work on member sessions and load them directly.
 
 `checkpoint` snapshots `main`; `snapshot` selects a fork. `main` cannot be parked.
 `destroy` removes a selected fork; session teardown uses `suspend` or `cleanup`.
@@ -176,8 +194,11 @@ sessions so configuration is resolved consistently.
 `WAYPOINT_SESSIONS_DIR` holds runtime/checkpoint data; `WAYPOINT_SESSION_INFO_DIR`
 holds registry records. Both default under `/tmp`. Use durable locations for both
 when persistence across reboots matters. Keep runtime paths short enough for Unix
-sockets and valid for OverlayFS mount options. `WAYPOINT_TMPFS_IMAGES` and
-`WAYPOINT_PHASE_STATS` are opt-in; pending tmpfs images are not durable until flushed.
+sockets and valid for OverlayFS mount options. `WAYPOINT_TMPFS_IMAGES`,
+`WAYPOINT_INCREMENTAL_DUMPS`, and `WAYPOINT_PHASE_STATS` are opt-in; pending tmpfs
+images are not durable until flushed, and incremental dumps chain a checkpoint's
+memory image to its parent's (`chain.go` decides when a full dump starts a new
+chain). `WAYPOINT_LOG_LEVEL` is CRIU's `-v` for every dump and restore (default 2).
 `WAYPOINT_NETWORK=private` (opt-in, needs pasta) gives each fork of a new session its
 own network namespace; a session keeps the mode it was created with.
 
@@ -204,13 +225,23 @@ a CRIU minimum on aarch64 for pointer-authentication support. Preserve the exist
 external-mount mapping and synchronous detached-restore protocol when changing CRIU
 integration; a successful build cannot establish that dump/restore works.
 
+Waypoint requires the `waypoint` branch of our CRIU fork (`criu --version` reports
+4.2.1.20261101 or later): it restores `ns_last_pid`, fixes the socketpair restore
+crash, and provides `restore --next-images-dir` with dumps that link their parent
+past that image set, which `incremental_dumps` needs. Waypoint neither detects nor
+works around other builds; with the stock 4.2 package `scripts/test-ns-last-pid.sh`
+fails, a snapshot of a restored tree that holds a socketpair across inverted pids
+cannot be restored, and with `incremental_dumps` on the first fork fails. Whether to
+detect the stock build at run time and degrade is the maintainer's decision; do not
+add such a check as part of another change.
+
 Choose validation for the affected behavior:
 
 - Go tests cover configuration, metadata, filesystem helpers, locks, parsing, and
   related logic. `./setup test` also runs the Bash completion tests. These do not
   replace real CRIU/namespace lifecycle checks.
 - For changes to CRIU, mounts, namespaces, lifecycle, `bash_init`, or the exec
-  protocol, run `sudo ./scripts/demo.sh` as the baseline runtime check, plus focused
+  protocol, run `sudo ./scripts/test-basic.sh` as the baseline runtime check, plus focused
   coverage for the change. It rebuilds binaries and asserts CLI behavior and cleanup;
   its Dockerfile section requires Buildah and reports a skip if unavailable.
 - For changes to private network mode, also run `sudo ./scripts/test-private-network.sh`
@@ -223,13 +254,20 @@ Choose validation for the affected behavior:
 - For changes to fabric attachment, also run `sudo ./scripts/test-fabric.sh`
   (TCP connections between attached forks of two sessions across snapshot,
   fork, park, suspend, and cleanup; refusals; fabric ports removed on release).
-- For changes to restore or the CRIU action script, also run
+- For changes to restore, also run
   `sudo ./scripts/test-ns-last-pid.sh` (new pids after checkpoint, fork, and a
   second-generation fork stay above the restored tree's).
+- For changes to dumps, restores, or `chain.go`, also run
+  `sudo ./scripts/bench-memory.sh` with `INCREMENTAL="0 1"`: it times checkpoints,
+  snapshots, and forks against a memory-heavy holder, with incremental dumps off
+  and on, and asserts the holder's state after every chain. `MEM_MB=128 DEPTH=4
+  FORKS=2 PATTERNS=random` is a quick check.
+- For changes to `diff`, also run `sudo ./scripts/test-diff.sh` (records between
+  two checkpoints, argument errors, and refusal of checkpoints that are not ready).
 - `sudo ./scripts/test-search-workflow.sh` adds an offline Dockerfile build, file
   transfer, concurrent branching, recursive snapshots/backtracking, export, and
   cleanup workload. Its header documents prerequisites and scaling options.
-- `sudo ./scripts/benchmark.sh` times each basic operation (median/min/max ms) for
+- `sudo ./scripts/bench-basic.sh` times each basic operation (median/min/max ms) for
   comparing hosts or spotting performance regressions; it asserts no behavior
   beyond success and cleanup.
 - Run Waypoint runtime operations as root through `sudo` or a root test harness.
@@ -240,3 +278,59 @@ Choose validation for the affected behavior:
   verify statements, examples, and links; runtime tests are unnecessary. For test
   changes, exercise the affected tests. Report commands, failures, skips, and coverage
   limits explicitly; do not describe a build or helper test as runtime validation.
+
+## Performance
+
+Waypoint's operations run on every agent step, so a change must not make them
+noticeably slower by accident.
+
+- Before committing a change to runtime code, compare the build before the change
+  with the build after it, on the same machine: `sudo ./scripts/bench-basic.sh` for
+  the basic operations, `sudo ./scripts/bench-memory.sh` for dumps and restores, and
+  `sudo env BASELINE_BIN=<waypoint before the change> ./scripts/bench-diff-blame.sh`
+  for `diff` and `blame`.
+- Run the two builds in turn (before, after, before, after, ...), several times each,
+  and compare medians. Timing one build after the other in blocks has given false
+  regressions.
+- A difference within the spread between runs of the same build, or a slight cost
+  that comes with the feature, is fine. Report the comparison in relative terms;
+  absolute numbers depend on the host and stay out of commits and pull requests.
+- If an operation gets clearly slower, stop and ask the human developer. Do not
+  decide on your own that the cost is acceptable. If the developer accepts it, the
+  commit has a body that says what got slower and why the change is worth it.
+
+## Development notes
+
+Notes on changes since the last release, to fold into the public documents at the
+next one.
+
+- **Full-dump rule (`chain.go`, `pagemap.go`).** With `incremental_dumps` on, a dump
+  is full once the chain's rent reaches `full_dump_ratio` times the price of a full
+  dump, or at `max_chain_sets`.
+  - **Rent:** the time of every restore of the chain's checkpoints above the mean of
+    its first level's restores, with the host's restore time per page for the
+    difference in pages. Restores by any fork count.
+  - **Price:** the host's dump time per page written times the pages only a full dump
+    would write (resident minus dirty). `PAGEMAP_SCAN` (Linux 6.7) counts them in the
+    fork's process tree before the dump; without it they are the pages of the base
+    checkpoint's dump.
+  - **Host times:** least-squares slopes of dump time over pages written and of
+    restore time over pages restored, kept in `.chain-costs.json` of the sessions dir
+    and updated after every snapshot. `.full-dump-rate.json` and a session's
+    `full-dump-rate.json` are no longer written.
+  - **New host:** until the host has measured a dump of a restored tree as large as
+    the fork's, a chain whose full dump is the session's first one is priced from
+    that dump's time per page, about half the real one, so the first chain is cut
+    early. Until it has a restore time per page, a restore that is slower because
+    the tree has more pages counts as rent in full.
+  - **Not counted:** an incremental snapshot's own time also grows with the chain;
+    the rent holds only restores, so under uniform writes a chain is cut a little
+    after its best length. The scan runs before every snapshot of a restored fork
+    and its time (`scan_ms` in the decision) grows with the tree's resident pages.
+  - The README (the `full_dump_ratio` paragraphs and the sessions-dir tree) and
+    `docs/architecture.md` (the `chain.go` entry and the file list) still describe
+    the v0.8.0 rule.
+- **Script names.** Tests are named `test-*.sh` and benchmarks `bench-*.sh`:
+  `scripts/demo.sh` is now `scripts/test-basic.sh`, `scripts/benchmark.sh` is
+  `scripts/bench-basic.sh` and `scripts/membench.sh` is `scripts/bench-memory.sh`.
+  The README still names `scripts/demo.sh` and `scripts/benchmark.sh`.
