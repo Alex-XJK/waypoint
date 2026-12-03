@@ -65,7 +65,8 @@ cleanup() {
   for f in "${FABRICS[@]}"; do ip netns del "$f" 2>/dev/null; done
   rm -rf "$WORK"
   printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
-  [ "$FAIL" -eq 0 ] && [ "$COMPLETED" -eq 1 ]
+  # A trap's last status does not become the script's exit status; exit does.
+  [ "$FAIL" -eq 0 ] && [ "$COMPLETED" -eq 1 ] || exit 1
 }
 trap cleanup EXIT
 
