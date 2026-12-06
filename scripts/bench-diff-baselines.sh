@@ -2,7 +2,7 @@
 # Benchmark Waypoint's filesystem diff against baselines
 #
 # Usage:
-#   sudo ./scripts/bench-fs-diff.sh <backend>
+#   sudo ./scripts/bench-diff-baselines.sh <backend>
 #
 #   <backend> can be waypoint, git, rsync, or gnu
 #
@@ -11,15 +11,15 @@
 #   WARMUP=1
 #   WAYPOINT_BIN=/path/to/waypoint
 #   BASELINE_BIN=/path/to/bench-diff-baseline
-#   TARGET_DIR=/
+#   KEEP if set, don't clean up session directories produced by the benchmarking
 
 set -euo pipefail
 export LC_ALL=C
 
 BACKEND="${1:-waypoint}"
-RUNS="${RUNS:-3}"
+RUNS="${RUNS:-10}"
 WARMUP="${WARMUP:-1}"
-TARGET_DIR="${TARGET_DIR:-/}"
+TARGET_DIR="/"    # baselines compare the whole tree, so every backend must use /
 W="${WAYPOINT_BIN:-$(command -v waypoint || true)}"
 B="${BASELINE_BIN:-$(command -v bench-diff-baseline || true)}"
 
@@ -66,6 +66,7 @@ trap 'exit 143' TERM
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || die "RUNS must be a positive integer"
 command -v hyperfine >/dev/null || die "hyperfine not installed"
+case "$BACKEND" in waypoint|git|gnu|rsync) ;; *) die "unknown backend '$BACKEND'" ;; esac
 
 echo "Target directory: $TARGET_DIR"
 echo "Warmup runs: $WARMUP"
@@ -164,7 +165,6 @@ echo
 # ---------------------------------------------------------------------------
 # Run benchmarks on the given backends
 # ---------------------------------------------------------------------------
-# name | session | from | to
 # name | session | from | to | description
 SCENARIOS=(
   "small-A-c1|$SESSION_S|A|c1|Small base, parent-child checkpoints: 1 file added."

@@ -58,7 +58,7 @@ func (m *Manager) BenchDiffBaselines(ckptIDFirst, ckptIDSecond, targetDir, backe
 	case "rsync":
 		data, err = rsyncDiff(d)
 		if err != nil {
-			return fmt.Errorf("gnu diff: %w", err)
+			return fmt.Errorf("rsync diff: %w", err)
 		}
 	default:
 		return fmt.Errorf("unsupported backend: %s", backend)
@@ -112,7 +112,7 @@ func gnuDiff(d *DiffFS) ([]byte, error) {
 	// -r recurse
 	// -q report only that files differ
 	// --no-dereference compare symlinks as links
-	cmd := exec.Command("diff", "-r", "-q", "--no-dereference", d.leftMountPoint, d.rightMountPoint)
+	cmd := exec.Command("diff", "-r", "-q", "--no-dereference", diffLeftMount, diffRightMount)
 	cmd.Dir = d.overlayDir // relative names keep the output short
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	var stdout, stderr bytes.Buffer
