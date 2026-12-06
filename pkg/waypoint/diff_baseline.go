@@ -2,6 +2,7 @@ package waypoint
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,7 +11,7 @@ import (
 )
 
 func (m *Manager) BenchDiffBaselines(ckptIDFirst, ckptIDSecond, targetDir, backend string) error {
-	if (backend != "git") {
+	if backend != "git" && backend != "gnu" && backend != "rsync" {
 		return fmt.Errorf("unsupported backend: %s", backend)
 	}
 	// begin code copy from diff.go to set up mounted merged views of each checkpoint
@@ -49,6 +50,16 @@ func (m *Manager) BenchDiffBaselines(ckptIDFirst, ckptIDSecond, targetDir, backe
 		if err != nil {
 			return fmt.Errorf("git tree diff: %w", err)
 		}
+	case "gnu":
+		data, err = gnuDiff(d)
+		if err != nil {
+			return fmt.Errorf("gnu diff: %w", err)
+		}
+	case "rsync":
+		data, err = rsyncDiff(d)
+		if err != nil {
+			return fmt.Errorf("gnu diff: %w", err)
+		}
 	default:
 		return fmt.Errorf("unsupported backend: %s", backend)
 	}
@@ -72,6 +83,48 @@ func (m *Manager) BenchDiffBaselines(ckptIDFirst, ckptIDSecond, targetDir, backe
 	return nil
 }
 
+func rsyncDiff(d *DiffFS) ([]byte, error) {
+	// rsync -rlnDi --delete [-c -p] right/ left/
+	//   -r  recurse
+	//   -l  copy symlinks as links (don't follow)
+	//   -n  dry run
+	//   -D  handle devices/specials (no "skipping" noise)
+	//   -i  itemize changes
+	//   --delete  report paths only in the old tree
+	//   -c  compare content checksums
+	//   -p  compare permissions
+	//   semantics are rsync <SOURCE> <DEST> answering how to get from DEST to SOURCE
+	args := []string{"-rlnDicp", "--delete"}
+	args = append(args, d.rightMountPoint+"/", d.leftMountPoint+"/")
+	cmd := exec.Command("rsync", args...)
+	cmd.Dir = d.overlayDir // relative paths, same as the diff helper
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("rsync: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func gnuDiff(d *DiffFS) ([]byte, error) {
+	// diff -r -q --no-dereference left right
+	// -r recurse
+	// -q report only that files differ
+	// --no-dereference compare symlinks as links
+	cmd := exec.Command("diff", "-r", "-q", "--no-dereference", d.leftMountPoint, d.rightMountPoint)
+	cmd.Dir = d.overlayDir // relative names keep the output short
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		var ee *exec.ExitError
+		if !(errors.As(err, &ee) && ee.ExitCode() == 1) {
+			return nil, fmt.Errorf("diff: %w: %s", err, strings.TrimSpace(stderr.String()))
+		}
+	}
+	return stdout.Bytes(), nil
+}
 
 // gitTreeDiff snapshots the left and right mounts into git trees and returns the name-status diff between them.
 // The scratch repo lives next to the mounts, in targetTempDir, so the normal workspace cleanup removes it.
