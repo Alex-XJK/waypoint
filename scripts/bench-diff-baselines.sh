@@ -2,16 +2,19 @@
 # Benchmark Waypoint's filesystem diff against GNU diff.
 #
 # Usage:
-#   sudo ./scripts/bench-fs-diff.sh NUM_DIRS FILES_PER_DIR
+#   sudo ./scripts/bench-fs-diff.sh <backend>
 #
 # Examples:
-#   sudo ./scripts/bench-fs-diff.sh 5 3
-#   sudo ./scripts/bench-fs-diff.sh 100 20
+#   sudo ./scripts/bench-fs-diff.sh waypoint
+#   sudo ./scripts/bench-fs-diff.sh git
 #
 # Optional environment:
+#   NUM_DIRS=5
+#   FILES_PER_DIR=5
 #   RUNS=10
+#   WARMUP=1
 #   WAYPOINT_BIN=/path/to/waypoint
-#   FS_DIFF_TEST_BINARY=/path/to/fsdiff-test
+#   BASELINE_BIN=/path/to/bench-diff-baseline
 #   TARGET_DIR=/
 #   BENCH_COMMAND='touch /test.txt'
 
@@ -20,53 +23,19 @@ export LC_ALL=C
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 
-NUM_DIRS="${1:?Usage: $0 NUM_DIRS FILES_PER_DIR}"
-FILES_PER_DIR="${2:?Usage: $0 NUM_DIRS FILES_PER_DIR}"
-
-# Validate numeric arguments before creating temporary files.
-[[ "$NUM_DIRS" =~ ^[1-9][0-9]*$ ]] || {
-    echo "ERROR: NUM_DIRS must be a positive integer" >&2
-    exit 1
-}
-
-[[ "$FILES_PER_DIR" =~ ^[1-9][0-9]*$ ]] || {
-    echo "ERROR: FILES_PER_DIR must be a positive integer" >&2
-    exit 1
-}
-
-RUNS="${RUNS:-10}"
+BACKEND="${1:-waypoint}"
+RUNS="${RUNS:-3}"
+WARMUP="${WARMUP:-1}"
 TARGET_DIR="${TARGET_DIR:-/}"
 BENCH_COMMAND="${BENCH_COMMAND:-touch /test.txt}"
-
+NUM_DIRS="${NUM_DIRS:-5}"
+FILES_PER_DIR="${FILES_PER_DIR:-5}"
 W="${WAYPOINT_BIN:-$(command -v waypoint || true)}"
-FS_DIFF_TEST_BINARY="${FS_DIFF_TEST_BINARY:-$REPO/bin/fsdiff-test}"
+B="${BASELINE_BIN:-$(command -v bench-diff-baseline || true)}"
 
 WORK="$(mktemp -d /tmp/wp-fsdiff.XXXXXX)"
 DOCKER_DIR="$WORK/docker-context"
-
 SESSION=""
-HELPER_PID=""
-HELPER_IN=""
-HELPER_OUT=""
-
-cleanup() {
-    local status=$?
-
-    # Ask the Go helper to unmount its filesystems.
-    if [[ -n "$HELPER_PID" ]]; then
-        echo cleanup >&"${HELPER_IN}" 2>/dev/null || true
-        wait "$HELPER_PID" 2>/dev/null || true
-    fi
-
-    # Clean up the Waypoint session.
-    if [[ -n "$SESSION" && -n "$W" ]]; then
-        "$W" cleanup "$SESSION" --force >/dev/null 2>&1 || true
-    fi
-
-    rm -rf "$WORK"
-    exit "$status"
-}
-trap cleanup EXIT
 
 die() {
     echo "ERROR: $*" >&2
@@ -76,22 +45,18 @@ die() {
 # ---------------------------------------------------------------------------
 # Validate environment
 # ---------------------------------------------------------------------------
-
 [[ $EUID -eq 0 ]] || die "Run as root (e.g. sudo $0 ...)"
 [[ -n "$W" ]] || die "Waypoint binary not found; set WAYPOINT_BIN"
-[[ -x "$FS_DIFF_TEST_BINARY" ]] || die "Go test binary not found: $FS_DIFF_TEST_BINARY"
-
-command -v jq >/dev/null || die "jq is required"
-command -v diff >/dev/null || die "GNU diff is required"
+[[ -n "$B" ]] || die "Baseline binary not found; set BASELINE_BIN"
 
 [[ "$RUNS" =~ ^[1-9][0-9]*$ ]] || die "RUNS must be a positive integer"
 
 echo "Directories: $NUM_DIRS"
 echo "Files per directory: $FILES_PER_DIR"
-echo "Total initial files in addition to python:3.11-slim: $((NUM_DIRS * FILES_PER_DIR))"
 echo "Target directory: $TARGET_DIR"
-echo "Measured diff runs: $RUNS"
-echo
+echo "Warmup runs: $WARMUP"
+echo "Measured runs: $RUNS"
+echo "Backend: $BACKEND"
 
 # ---------------------------------------------------------------------------
 # Generate Docker build context
@@ -118,70 +83,47 @@ echo "Generated Dockerfile in $DOCKER_DIR"
 # ---------------------------------------------------------------------------
 # Build environment and create checkpoints
 # ---------------------------------------------------------------------------
-
 echo "Building Waypoint environment..."
-
 BUILD_OUTPUT="$("$W" build "$DOCKER_DIR" --quiet)"
 SESSION="$(printf '%s\n' "$BUILD_OUTPUT" | sed -n '1{s/,.*//;p;}')"
-
 [[ -n "$SESSION" ]] || die "Could not parse session ID from waypoint build output"
-
 echo "Session: $SESSION"
 echo
 
+# create the checkpoints to run against
+# 1) A vs B: A is base, B is direct child with one file change
 "$W" checkpoint "$SESSION" A
 echo "Exec command: $BENCH_COMMAND"
 "$W" exec "$SESSION" main -- "$BENCH_COMMAND"
 "$W" checkpoint "$SESSION" B
 
-echo
-
 # ---------------------------------------------------------------------------
-# Start Go helper.
-#
-# It creates the mounts, runs getFSDiff, prints JSON, and stays alive until
-# Bash tells it to clean up.
+# Run benchmarks on the given backends
 # ---------------------------------------------------------------------------
+CACHE_DIR="/mydata/waypoint-sessions/$SESSION/diffs"
 
-echo "Starting Waypoint filesystem diff..."
-
-coproc FS_DIFF {
-    "$FS_DIFF_TEST_BINARY" \
-        -test.run='^TestFSDiffServe$' \
-        -- serve \
-        --session "$SESSION" \
-        --left A \
-        --right B \
-        --target "$TARGET_DIR" \
-        --runs "$RUNS"
-}
-
-HELPER_PID="$FS_DIFF_PID"
-HELPER_IN="${FS_DIFF[1]}"
-HELPER_OUT="${FS_DIFF[0]}"
-
-if ! IFS= read -r HELPER_RESULT <&"${HELPER_OUT}"; then
-    die "Go helper exited before returning mount information"
+if [[ "$BACKEND" == "waypoint" ]]; then
+    echo
+    echo "Measuring waypoint diff $SESSION A B --dir $TARGET_DIR"
+    hyperfine --warmup "$WARMUP" --runs "$RUNS" -N --show-output \
+        --prepare "rm -rf '$CACHE_DIR'/A-B-* && ! ls '$CACHE_DIR' 2>/dev/null" \
+        --export-json "waypoint-diff-results.json" \
+        "'$W' diff '$SESSION' A B --dir '$TARGET_DIR'"
+fi
+if [[ "$BACKEND" == "git" ]]; then
+    echo
+    echo "Measuring git baseline $SESSION A B --dir $TARGET_DIR"
+    hyperfine --warmup "$WARMUP" --runs "$RUNS" -N --show-output \
+        --prepare "rm -rf '$CACHE_DIR'/A-B-* && ! ls '$CACHE_DIR' 2>/dev/null" \
+        --export-json "git-diff-results.json" \
+        "'$B' git '$SESSION' A B --dir '$TARGET_DIR'"
 fi
 
-NUM_RUNS="$(jq -er '.num_runs' <<<"$HELPER_RESULT")"
-AVG_WAYPOINT_MS="$(jq -er '.average_waypoint_ms' <<<"$HELPER_RESULT")"
-MED_WAYPOINT_MS="$(jq -er '.median_waypoint_ms' <<<"$HELPER_RESULT")"
-AVG_GNU_MS="$(jq -er '.average_gnu_ms' <<<"$HELPER_RESULT")"
-MED_GNU_MS="$(jq -er '.median_gnu_ms' <<<"$HELPER_RESULT")"
+echo 
+echo "Cleaning up..."
+if [[ -n "$SESSION" && -n "$W" ]]; then
+    "$W" cleanup "$SESSION" --force >/dev/null 2>&1 || true
+fi
 
-# ---------------------------------------------------------------------------
-# Results
-# ---------------------------------------------------------------------------
-echo
-echo "Results"
-echo "----------------------------------------"
-
-printf "%-24s %12s\n" "Number of iterations" "$NUM_RUNS"
-printf "%-24s %12s\n" "Waypoint getFSDiff average ms" "$AVG_WAYPOINT_MS"
-printf "%-24s %12s\n" "Waypoint getFSDiff median ms" "$MED_WAYPOINT_MS"
-printf "%-24s %12s\n" "GNU diff average ms" "$AVG_GNU_MS"
-printf "%-24s %12s\n" "GNU diff median ms" "$MED_GNU_MS"
-
-echo
-echo "Mounts and session will now be cleaned up."
+rm -rf "$WORK"
+exit
