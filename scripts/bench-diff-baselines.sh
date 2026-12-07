@@ -16,6 +16,7 @@
 set -euo pipefail
 export LC_ALL=C
 
+BASELINE_BIN="/users/alexxjk/dg-waypoint/bin/diff-blame-baseline"
 BACKEND="${1:-waypoint}"
 RUNS="${RUNS:-10}"
 WARMUP="${WARMUP:-1}"
