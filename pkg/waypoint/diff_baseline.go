@@ -163,27 +163,27 @@ func gitTreeDiff(d *DiffFS) ([]byte, error) {
 	}
 
 	// 1. Initialize the scratch repo.
-	if _, err := run(targetTempDir, nil, "init", "-q", "--bare", gitDir); err != nil {
+	if _, err := run(targetTempDir, nil, "init", "-q", "--bare", "--template=", gitDir); err != nil {
 		return nil, err
 	}
-	repoEnv := []string{"GIT_DIR=" + gitDir}
-	for _, kv := range [][2]string{
-		{"core.bare", "false"},             // a bare repo refuses work-tree commands
-		{"core.compression", "0"},          // time reading + hashing, not zlib
-		{"core.excludesFile", "/dev/null"}, // ignore the user's global ignore file
-	} {
-		if _, err := run(targetTempDir, repoEnv, "config", kv[0], kv[1]); err != nil {
-			return nil, err
-		}
+	baseEnv := []string{
+		"GIT_DIR=" + gitDir,
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_COUNT=4",
+		"GIT_CONFIG_KEY_0=core.bare", "GIT_CONFIG_VALUE_0=false",
+		"GIT_CONFIG_KEY_1=core.compression", "GIT_CONFIG_VALUE_1=0",
+		"GIT_CONFIG_KEY_2=core.fsync", "GIT_CONFIG_VALUE_2=none",
+		"GIT_CONFIG_KEY_3=core.excludesFile", "GIT_CONFIG_VALUE_3=/dev/null",
+		"LC_ALL=C",
 	}
 
 	// 2. Build one tree per mount, each with its own index file in the same repo.
 	snapshot := func(mountDir, label string) (string, error) {
-		env := []string{
-			"GIT_DIR=" + gitDir,
-			"GIT_WORK_TREE=" + mountDir,
-			"GIT_INDEX_FILE=" + filepath.Join(gitDir, "index-"+label),
-		}
+		env := append(append([]string(nil), baseEnv...),
+			"GIT_WORK_TREE="+mountDir,
+			"GIT_INDEX_FILE="+filepath.Join(gitDir, "index-"+label),
+		)
 		// add -A: read and hash every file, write blobs, fill this side's index.
 		// cmd.Dir = mountDir so the work-tree root is the current directory.
 		if _, err := run(mountDir, env, "add", "-A"); err != nil {
@@ -209,5 +209,5 @@ func gitTreeDiff(d *DiffFS) ([]byte, error) {
 
 	// 3. Compare the two trees. --name-status gives a status letter plus path,
 	// with no line-level changes; -r recurses into subtrees.
-	return run(targetTempDir, repoEnv, "diff-tree", "-r", "--name-status", leftTree, rightTree)
+	return run(targetTempDir, baseEnv, "diff-tree", "-r", "--name-status", leftTree, rightTree)
 }
