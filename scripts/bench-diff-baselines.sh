@@ -184,6 +184,7 @@ print_version() {
 run_scenario() {   # run_scenario <name> <session> <from> <to>
     local name=$1 session=$2 from=$3 to=$4 desc=$5
     local cache_dir="/mydata/waypoint-sessions/$session/diffs"
+    local timing="/mydata/baselines/$BACKEND-$name.timing"
     local cmd
     if [[ "$BACKEND" == "waypoint" ]]; then
         cmd="'$W' diff '$session' $from $to --dir '$TARGET_DIR'"
@@ -194,7 +195,8 @@ run_scenario() {   # run_scenario <name> <session> <from> <to>
     echo
     echo "Measuring $BACKEND on $name ($session $from -> $to)"
     echo "  $desc"
-    hyperfine --warmup "$WARMUP" --runs "$RUNS" -N \
+    : > "$timing"
+     WAYPOINT_TIMING_FILE="$timing" hyperfine --warmup "$WARMUP" --runs "$RUNS" -N \
         --output "/mydata/baselines/$BACKEND-$name.txt" \
         --prepare "rm -rf '$cache_dir'" \
         --export-json "/mydata/baselines/$BACKEND-$name.json" \

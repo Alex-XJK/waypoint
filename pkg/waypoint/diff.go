@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"github.com/checkpoint-restore/go-criu/v8/crit"
 	criu_core "github.com/checkpoint-restore/go-criu/v8/crit/images/criu-core"
@@ -1170,7 +1171,9 @@ func (m *Manager) PrintDiff(ckptIDFirst, ckptIDSecond, targetDir string) error {
 	}
 
 	// FS
+	t0 := time.Now()
 	d, cachedData, err := m.setupDiffFS(ckptIDFirst, ckptIDSecond, normalizedTargetDir)
+	logTiming("setupDiffFS", time.Since(t0))
 	if err != nil {
 		return err
 	}
@@ -1239,4 +1242,17 @@ func (m *Manager) PrintDiff(ckptIDFirst, ckptIDSecond, targetDir string) error {
 	}
 
 	return nil
+}
+
+func logTiming(name string, d time.Duration) {
+	path := os.Getenv("WAYPOINT_TIMING_FILE")
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	fmt.Fprintf(f, "%s %.3f\n", name, float64(d)/float64(time.Millisecond))
 }

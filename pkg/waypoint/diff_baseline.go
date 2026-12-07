@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func (m *Manager) BenchDiffBaselines(ckptIDFirst, ckptIDSecond, targetDir, backend string) error {
@@ -28,7 +29,9 @@ func (m *Manager) BenchDiffBaselines(ckptIDFirst, ckptIDSecond, targetDir, backe
 
 	// removed check if checkpoints are same because not used in benchmark
 
+	t0 := time.Now()
 	d, cachedData, err := m.setupDiffFS(ckptIDFirst, ckptIDSecond, normalizedTargetDir)
+	logTiming("setupDiffFS", time.Since(t0))
 	if err != nil {
 		return err
 	}
