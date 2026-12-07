@@ -189,7 +189,7 @@ run_scenario() {   # run_scenario <name> <session> <from> <to>
     if [[ "$BACKEND" == "waypoint" ]]; then
         cmd="'$W' diff '$session' $from $to --dir '$TARGET_DIR'"
     else
-        cmd="'$B' $BACKEND '$session' $from $to --dir '$TARGET_DIR'"
+        cmd="'$B' diff $BACKEND '$session' $from $to --dir '$TARGET_DIR'"
     fi
 
     echo
