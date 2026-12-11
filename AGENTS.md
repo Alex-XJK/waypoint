@@ -240,6 +240,12 @@ Choose validation for the affected behavior:
 - `sudo ./scripts/bench-basic.sh` times each basic operation (median/min/max ms) for
   comparing hosts or spotting performance regressions; it asserts no behavior
   beyond success and cleanup.
+- `sudo ./scripts/test-all.sh` runs `test-basic.sh`, `test-diff.sh`,
+  `test-private-network.sh`, and `test-search-workflow.sh` in turn with one build, and
+  after each compares the host with its state before: mounts, pid namespaces,
+  Waypoint processes, session and temporary directories, and Buildah containers and
+  images. Other Waypoint activity on the same host shows up as leftovers. Give it
+  test names to run a subset; `ns-last-pid` is accepted by name.
 - Run Waypoint runtime operations as root through `sudo` or a root test harness.
   Use private test sessions/paths, clean only resources created by the test, and
   verify that their processes and mounts are gone. Use the same registry/config
@@ -248,6 +254,16 @@ Choose validation for the affected behavior:
   verify statements, examples, and links; runtime tests are unnecessary. For test
   changes, exercise the affected tests. Report commands, failures, skips, and coverage
   limits explicitly; do not describe a build or helper test as runtime validation.
+
+The `CI` workflow (`.github/workflows/ci.yml`) runs on pull requests, pushes to
+`main`, release tags, and manual runs. Its unit job checks `gofmt`, runs `go vet`,
+builds for amd64 and arm64, and runs the Bash completion tests and `go test ./...`.
+Its runtime job installs the host dependencies with `./setup deps-ubuntu` and runs
+`scripts/test-all.sh` as root. That CRIU is the distribution package, so CI covers
+full dumps only: `incremental_dumps` and `scripts/test-ns-last-pid.sh` need our CRIU
+build and are run by hand. Both jobs send coverage to Codecov, the runtime job from a
+`go build -cover` binary; the Codecov statuses are informational
+(`.github/codecov.yml`).
 
 ## Performance
 
