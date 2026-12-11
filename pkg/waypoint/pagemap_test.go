@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -137,6 +138,8 @@ func TestSoftDirtyPagesOfTree(t *testing.T) {
 	}
 	// A shell with one child.
 	cmd := exec.Command("sh", "-c", "sleep 60 & wait")
+	// Its own process group, so the kill below reaches the child too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
@@ -146,13 +149,19 @@ func TestSoftDirtyPagesOfTree(t *testing.T) {
 		_ = cmd.Wait()
 	}()
 	var pids []int
+	var comm string
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		var err error
 		if pids, err = treePIDs(cmd.Process.Pid); err != nil {
 			t.Fatalf("treePIDs: %v", err)
 		}
-		if len(pids) == 2 || time.Now().After(deadline) {
+		// The child is still named sh between its fork and its exec.
+		if len(pids) == 2 {
+			data, _ := os.ReadFile("/proc/" + strconv.Itoa(pids[1]) + "/comm")
+			comm = strings.TrimSpace(string(data))
+		}
+		if comm == "sleep" || time.Now().After(deadline) {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -160,8 +169,7 @@ func TestSoftDirtyPagesOfTree(t *testing.T) {
 	if len(pids) != 2 || pids[0] != cmd.Process.Pid {
 		t.Fatalf("treePIDs = %v, want the shell %d and its child", pids, cmd.Process.Pid)
 	}
-	comm, _ := os.ReadFile("/proc/" + strconv.Itoa(pids[1]) + "/comm")
-	if strings.TrimSpace(string(comm)) != "sleep" {
+	if comm != "sleep" {
 		t.Fatalf("child %d is %q, want sleep", pids[1], comm)
 	}
 	if slices.Contains(pids, os.Getpid()) {

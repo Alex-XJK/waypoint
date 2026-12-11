@@ -11,7 +11,7 @@
 # Requires (see the "Environment" checks below):
 #   - root (CRIU needs it)
 #   - CRIU >= 4.0  (older CRIU cannot restore PAC-built binaries on arm64)
-#   - Go toolchain
+#   - Go toolchain, unless WAYPOINT_BIN and BASH_INIT_BIN are given
 #   - buildah, optionally: without it the image ENV/WORKDIR section is skipped
 #
 # Usage:  sudo ./scripts/test-basic.sh
@@ -26,6 +26,7 @@ SESSION=""
 # Resolved from `waypoint info` after the build; see "Resolve effective paths".
 SESSIONS_DIR=""
 SESSION_INFO_DIR=""
+W="$BIN/waypoint"
 CURRENT_SECTION="startup"
 COMPLETED=0
 
@@ -60,7 +61,7 @@ cleanup() {
   if [ "$COMPLETED" -ne 1 ]; then
     printf '\n\033[0;31m!! aborted during "%s" — the sections after it never ran\033[0m\n' "$CURRENT_SECTION"
   fi
-  [ -n "$SESSION" ] && "$BIN/waypoint" cleanup "$SESSION" --force >/dev/null 2>&1 || true
+  [ -n "$SESSION" ] && "$W" cleanup "$SESSION" --force >/dev/null 2>&1 || true
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -89,21 +90,25 @@ criu check >/dev/null 2>&1 && echo "criu check: ok" || echo "criu check: WARNING
 # ---------------------------------------------------------------------------
 say "Build waypoint + bash_init"
 # ---------------------------------------------------------------------------
-# sudo often has a trimmed PATH; find the Go toolchain explicitly.
-GO="$(command -v go || true)"
-for cand in /usr/local/go/bin/go "$HOME/go/bin/go" "/home/$SUDO_USER/go/bin/go"; do
-  [ -n "$GO" ] && break
-  [ -x "$cand" ] && GO="$cand"
-done
-[ -n "$GO" ] || { echo "go toolchain not found on PATH; set it or run: PATH=/usr/local/go/bin:\$PATH sudo -E ./scripts/test-basic.sh"; exit 1; }
-mkdir -p "$BIN"
-( cd "$REPO"
-  env GOCACHE="$GOCACHE" "$GO" build -o "$BIN/waypoint" ./cmd/waypoint
-  # bash_init is staged inside the container; build it static so it needs no
-  # host loader/libs inside the rootfs.
-  env GOCACHE="$GOCACHE" CGO_ENABLED=0 "$GO" build -o "$BIN/bash_init" ./cmd/bash-init )
-export WAYPOINT_BASH_INIT_SRC="$BIN/bash_init"
-echo "built into $BIN"
+if [ -n "${WAYPOINT_BIN:-}" ] && [ -n "${BASH_INIT_BIN:-}" ]; then
+  W="$WAYPOINT_BIN"; export WAYPOINT_BASH_INIT_SRC="$BASH_INIT_BIN"
+else
+  # sudo often has a trimmed PATH; find the Go toolchain explicitly.
+  GO="$(command -v go || true)"
+  for cand in /usr/local/go/bin/go "$HOME/go/bin/go" "/home/${SUDO_USER:-}/go/bin/go"; do
+    [ -n "$GO" ] && break
+    [ -x "$cand" ] && GO="$cand"
+  done
+  [ -n "$GO" ] || { echo "go toolchain not found on PATH; set it or run: PATH=/usr/local/go/bin:\$PATH sudo -E ./scripts/test-basic.sh"; exit 1; }
+  mkdir -p "$BIN"
+  ( cd "$REPO"
+    env GOCACHE="$GOCACHE" "$GO" build -o "$BIN/waypoint" ./cmd/waypoint
+    # bash_init is staged inside the container; build it static so it needs no
+    # host loader/libs inside the rootfs.
+    env GOCACHE="$GOCACHE" CGO_ENABLED=0 "$GO" build -o "$BIN/bash_init" ./cmd/bash-init )
+  export WAYPOINT_BASH_INIT_SRC="$BIN/bash_init"
+fi
+echo "waypoint: $W"
 
 # ---------------------------------------------------------------------------
 say "Assemble a minimal rootfs"
@@ -130,8 +135,6 @@ for l in /lib/ld-linux-aarch64.so.1 /lib64/ld-linux-x86-64.so.2; do
   [ -f "$l" ] && { mkdir -p "$ROOTFS$(dirname "$l")"; cp -n "$l" "$ROOTFS$l"; }
 done
 echo "rootfs: $ROOTFS ($(du -sh "$ROOTFS" | cut -f1))"
-
-W="$BIN/waypoint"
 
 # ---------------------------------------------------------------------------
 say "Resolve effective paths"

@@ -1,0 +1,11 @@
+# Coverage is recorded for reference. No status fails when it drops.
+coverage:
+  status:
+    project:
+      default:
+        informational: true
+    patch:
+      default:
+        informational: true
+
+comment: false

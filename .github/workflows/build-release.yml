@@ -2,11 +2,8 @@ name: Build and Release
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
-  pull_request:
   release:
     types:
       - published
@@ -63,8 +60,6 @@ jobs:
           set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             version="${GITHUB_REF_NAME}"
-          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
-            version="pr-${{ github.event.number }}-${GITHUB_SHA::7}"
           else
             version="${GITHUB_REF_NAME:-dev}-${GITHUB_SHA::7}"
           fi

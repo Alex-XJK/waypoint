@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "gofmt reports these files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: ./setup build
+
+      - name: Build for arm64
+        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build ./...
+
+      - name: Bash completion tests
+        run: bash scripts/test-bash-completion.sh
+
+      - name: Go tests
+        run: go test -covermode=atomic -coverprofile=unit.coverage.out ./...
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          files: unit.coverage.out
+          flags: unit
+          disable_search: true
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+  runtime:
+    name: Runtime tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      # The CRIU here is the distribution package, so the tests run with full
+      # dumps. busybox-static is for the test root filesystems.
+      - name: Install host dependencies
+        run: |
+          sudo env "PATH=$PATH" ./setup deps-ubuntu
+          sudo apt-get install -y busybox-static
+
+      - name: Build
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/cover"
+          go build -cover -trimpath -o "$RUNNER_TEMP/bin/waypoint" ./cmd/waypoint
+          CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/bin/bash_init" ./cmd/bash-init
+
+      - name: Check the host
+        run: |
+          uname -srm
+          criu --version
+          buildah --version
+          pasta --version | head -n1
+          sudo env "PATH=$PATH" ./setup check
+
+      - name: Runtime tests
+        run: |
+          sudo env "PATH=$PATH" GITHUB_ACTIONS=true \
+            GOCOVERDIR="$RUNNER_TEMP/cover" \
+            WAYPOINT_BIN="$RUNNER_TEMP/bin/waypoint" \
+            BASH_INIT_BIN="$RUNNER_TEMP/bin/bash_init" \
+            WORKFLOW_ARTIFACT_DIR="$RUNNER_TEMP/search-workflow" \
+            ./scripts/test-all.sh
+
+      - name: Convert coverage data
+        run: |
+          go tool covdata percent -i="$RUNNER_TEMP/cover"
+          go tool covdata textfmt -i="$RUNNER_TEMP/cover" -o=runtime.coverage.out
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v5
+        with:
+          files: runtime.coverage.out
+          flags: runtime
+          disable_search: true
+          fail_ci_if_error: false
+          token: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Keep the search-workflow record
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: search-workflow
+          path: ${{ runner.temp }}/search-workflow
+          if-no-files-found: ignore
+          retention-days: 7
