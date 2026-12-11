@@ -207,6 +207,13 @@ func incrementalDumpsInfo() ConfigValue {
 // 108 bytes including the trailing NUL.
 const maxUnixSocketPath = 107
 
+// StateDirs resolves the configuration and returns the sessions directory
+// (runtime and checkpoint data) and the session registry directory.
+func StateDirs() (sessionsDir, infoDir string) {
+	loadConfig()
+	return DefaultSessionsDir, SessionInfoDir
+}
+
 // validateSessionsDir fails fast when the sessions dir is so deep that the
 // host-side shell socket dial path would exceed the unix sun_path limit.
 // The host dials /proc/<pid>/root/<sessionsDir>/<16hex>/temp/shell_<16hex>.sock
