@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -137,6 +138,8 @@ func TestSoftDirtyPagesOfTree(t *testing.T) {
 	}
 	// A shell with one child.
 	cmd := exec.Command("sh", "-c", "sleep 60 & wait")
+	// Its own process group, so the kill below reaches the child too.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start: %v", err)
 	}
