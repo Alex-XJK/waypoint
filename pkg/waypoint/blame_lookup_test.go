@@ -54,7 +54,7 @@ func TestLookupLayer(t *testing.T) {
 		}, layerPresent},
 		{"directory at the target", func(t *testing.T, layer string) {
 			writeTestFile(t, filepath.Join(layer, "app/src/main.py/inner"), "x\n")
-		}, layerHidden},
+		}, layerDir},
 		{"file above the target", func(t *testing.T, layer string) {
 			writeTestFile(t, filepath.Join(layer, "app/src"), "x\n")
 		}, layerHidden},

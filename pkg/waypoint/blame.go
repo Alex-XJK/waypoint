@@ -1,6 +1,10 @@
 package waypoint
 
-// TODO add description
+// File-level blame across a checkpoint's OverlayFS layer chain.
+//
+// LoadBlameChain resolves a checkpoint's base rootfs and ancestor layer chain
+// once. Blame follows one path through each layer with O(1) per-layer component
+// lookup (lookupLayer / advance) and builds unified-diff records concurrently.
 
 import (
 	"bytes"
@@ -19,6 +23,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// blameOriginID names the base rootfs as the origin of a line or version.
+const blameOriginID = "original"
+
 type BlameResult struct {
 	TargetPath   string            `json:"target_path"`
 	TargetCkptID string            `json:"target_checkpoint_id"`
@@ -35,16 +42,23 @@ type BlameCkptRecord struct {
 
 type state struct {
 	visible      bool
+	isDir        bool
 	rootViewPath string
 	ckptID       string
+}
+
+func isMissingOrUnsupportedXattr(err error) bool {
+	return errors.Is(err, unix.ENODATA) ||
+		errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.ENOTSUP)
 }
 
 func isOpaque(dir string) (bool, error) {
 	value := make([]byte, 10)
 	n, err := unix.Getxattr(dir, "trusted.overlay.opaque", value)
 	if err != nil {
-		if errors.Is(err, unix.ENODATA) {
-			return false, nil // Xattr doesn't exist; not opaque.
+		if isMissingOrUnsupportedXattr(err) {
+			return false, nil // Xattr doesn't exist or unsupported; not opaque.
 		}
 		return false, fmt.Errorf("get opaque xattr for %s: %w", dir, err)
 	}
@@ -67,7 +81,7 @@ func isWhiteoutInfo(path string, info os.FileInfo) (bool, error) {
 	if info.Mode().IsRegular() && info.Size() == 0 {
 		_, err := unix.Getxattr(path, "trusted.overlay.whiteout", nil)
 		if err != nil {
-			if errors.Is(err, unix.ENODATA) {
+			if isMissingOrUnsupportedXattr(err) {
 				return false, nil
 			}
 			return false, err
@@ -132,11 +146,71 @@ func isBinaryFile(path string, size int64, buf []byte) (bool, error) {
 		return false, fmt.Errorf("read file %s: %w", path, err)
 	}
 	defer file.Close()
-	n, err := io.ReadFull(file, buf[:blameBinarySniffBytes])
+	sniffLen := min(len(buf), blameBinarySniffBytes)
+	n, err := io.ReadFull(file, buf[:sniffLen])
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return false, fmt.Errorf("read file %s: %w", path, err)
 	}
 	return bytes.IndexByte(buf[:n], 0) >= 0, nil
+}
+
+// sniffedFile holds an open regular file whose first blameBinarySniffBytes
+// bytes have already been checked for NUL. If eof is true, the entire file is
+// in prefix and file is nil (already closed).
+type sniffedFile struct {
+	file   *os.File
+	prefix []byte
+	eof    bool
+}
+
+func (s *sniffedFile) close() {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+}
+
+func (s *sniffedFile) readString(path string, size int64) (string, error) {
+	defer s.close()
+	if s.eof {
+		return string(s.prefix), nil
+	}
+	var content strings.Builder
+	grow := max(int(size), len(s.prefix))
+	content.Grow(grow)
+	content.Write(s.prefix)
+	if _, err := io.Copy(&content, s.file); err != nil {
+		return "", fmt.Errorf("read file %s: %w", path, err)
+	}
+	return content.String(), nil
+}
+
+// openAndSniff opens a regular file once, sniffs its first blameBinarySniffBytes
+// bytes for NUL, and either marks it binary (closing the file) or returns the
+// sniffed handle ready to finish reading without a second open.
+func openAndSniff(path string, size int64, buf []byte) (sniffedFile, bool, error) {
+	if size > blameBigFileBytes {
+		return sniffedFile{}, true, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return sniffedFile{}, false, fmt.Errorf("read file %s: %w", path, err)
+	}
+	sniffLen := min(len(buf), blameBinarySniffBytes)
+	n, err := io.ReadFull(file, buf[:sniffLen])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		_ = file.Close()
+		return sniffedFile{}, false, fmt.Errorf("read file %s: %w", path, err)
+	}
+	if bytes.IndexByte(buf[:n], 0) >= 0 {
+		_ = file.Close()
+		return sniffedFile{}, true, nil
+	}
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		_ = file.Close()
+		return sniffedFile{prefix: buf[:n], eof: true}, false, nil
+	}
+	return sniffedFile{file: file, prefix: buf[:n]}, false, nil
 }
 
 // regularSize returns the size of path and whether it is a regular file.
@@ -214,28 +288,27 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 		if !prevRegular || !nextRegular {
 			return record, nil
 		}
-		differ, err := pathsDiffer(event.prev.rootViewPath, event.next.rootViewPath, bufs)
-		if err != nil {
-			return fail(err)
-		}
-		if !differ {
-			record.ChangeType = ChangeTypeMetadata
-			return record, nil
+		if prevSize == nextSize {
+			differ, err := pathsDiffer(event.prev.rootViewPath, event.next.rootViewPath, bufs)
+			if err != nil {
+				return fail(err)
+			}
+			if !differ {
+				record.ChangeType = ChangeTypeMetadata
+				return record, nil
+			}
 		}
 	}
 
-	for _, version := range []struct {
-		path    string
-		size    int64
-		regular bool
-	}{
-		{event.prev.rootViewPath, prevSize, prevRegular},
-		{event.next.rootViewPath, nextSize, nextRegular},
-	} {
-		if !version.regular {
-			continue
-		}
-		binary, err := isBinaryFile(version.path, version.size, bufs.left)
+	if (prevRegular && prevSize > blameBigFileBytes) || (nextRegular && nextSize > blameBigFileBytes) {
+		record.Binary = true
+		return record, nil
+	}
+
+	var prevSniff, nextSniff sniffedFile
+	if prevRegular {
+		var binary bool
+		prevSniff, binary, err = openAndSniff(event.prev.rootViewPath, prevSize, bufs.left)
 		if err != nil {
 			return fail(err)
 		}
@@ -243,17 +316,30 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 			record.Binary = true
 			return record, nil
 		}
+		defer prevSniff.close()
+	}
+	if nextRegular {
+		var binary bool
+		nextSniff, binary, err = openAndSniff(event.next.rootViewPath, nextSize, bufs.right)
+		if err != nil {
+			return fail(err)
+		}
+		if binary {
+			record.Binary = true
+			return record, nil
+		}
+		defer nextSniff.close()
 	}
 
 	defer budget.acquire(prevSize + nextSize)()
 	var prevText, nextText string
 	if prevRegular {
-		if prevText, err = readFileString(event.prev.rootViewPath, prevSize); err != nil {
+		if prevText, err = prevSniff.readString(event.prev.rootViewPath, prevSize); err != nil {
 			return fail(err)
 		}
 	}
 	if nextRegular {
-		if nextText, err = readFileString(event.next.rootViewPath, nextSize); err != nil {
+		if nextText, err = nextSniff.readString(event.next.rootViewPath, nextSize); err != nil {
 			return fail(err)
 		}
 	}
@@ -266,9 +352,12 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 // buildBlameRecords builds the records of events, in order, on up to
 // compareWorkers goroutines.
 func buildBlameRecords(events []*blameEvent) ([]BlameCkptRecord, error) {
+	return buildBlameRecordsWithBudget(events, newDiffBudget())
+}
+
+func buildBlameRecordsWithBudget(events []*blameEvent, budget *diffBudget) ([]BlameCkptRecord, error) {
 	records := make([]BlameCkptRecord, len(events))
 	errs := make([]error, len(events))
-	budget := newDiffBudget()
 	var next atomic.Int64
 	var failed atomic.Bool
 	var wg sync.WaitGroup
@@ -302,15 +391,20 @@ type layerEntry int
 
 const (
 	layerUntouched layerEntry = iota // nothing at the target path
-	layerHidden                      // a whiteout, an opaque directory or a non-directory on the path, or a directory at it
+	layerHidden                      // a whiteout, an opaque directory, or a non-directory on an ancestor
+	layerDir                         // a directory at the target path
 	layerPresent                     // a file, symlink or other non-directory at the target path
 )
 
-// lookupLayer reports what the layer rooted at layerRoot holds at targetPath,
-// and the entry's host path for layerPresent. It walks the path one component
-// at a time and stops at the first that is not a directory, so it follows no
-// symlink.
+// lookupLayer reports what the OverlayFS layer rooted at layerRoot holds at
+// targetPath, and the entry's host path for layerPresent. It walks the path one
+// component at a time and stops at the first that is not a directory, so it
+// follows no symlink.
 func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
+	return lookupLayerWithOverlay(layerRoot, targetPath, true)
+}
+
+func lookupLayerWithOverlay(layerRoot, targetPath string, overlay bool) (layerEntry, string, error) {
 	components := strings.Split(strings.TrimPrefix(targetPath, "/"), "/")
 	path := layerRoot
 	var ancestors []string // the layer's directories above the target, outermost first
@@ -318,6 +412,9 @@ func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
 		path = filepath.Join(path, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
+			if !overlay {
+				return layerUntouched, "", nil
+			}
 			// An opaque directory above the missing entry hides the lower layers.
 			for j := len(ancestors) - 1; j >= 0; j-- {
 				opaque, err := isOpaque(ancestors[j])
@@ -337,7 +434,7 @@ func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
 		last := i == len(components)-1
 		if info.IsDir() {
 			if last {
-				return layerHidden, "", nil
+				return layerDir, "", nil
 			}
 			ancestors = append(ancestors, path)
 			continue
@@ -345,12 +442,14 @@ func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
 		if !last {
 			return layerHidden, "", nil
 		}
-		whiteout, err := isWhiteoutInfo(path, info)
-		if err != nil {
-			return layerUntouched, "", fmt.Errorf("check whiteout %s: %w", path, err)
-		}
-		if whiteout {
-			return layerHidden, "", nil
+		if overlay {
+			whiteout, err := isWhiteoutInfo(path, info)
+			if err != nil {
+				return layerUntouched, "", fmt.Errorf("check whiteout %s: %w", path, err)
+			}
+			if whiteout {
+				return layerHidden, "", nil
+			}
 		}
 		return layerPresent, path, nil
 	}
@@ -363,10 +462,14 @@ type blameEvent struct {
 	change     ChangeType
 }
 
-// advance applies the layer rooted at layerRoot to st, the target's state
-// below that layer, and returns the change the layer makes, or nil.
+// advance applies the OverlayFS layer rooted at layerRoot to st, the target's
+// state below that layer, and returns the change the layer makes, or nil.
 func advance(st *state, layerRoot, ckptID, targetPath string) (*blameEvent, error) {
-	entry, hostPath, err := lookupLayer(layerRoot, targetPath)
+	return advanceLayer(st, layerRoot, ckptID, targetPath, true)
+}
+
+func advanceLayer(st *state, layerRoot, ckptID, targetPath string, overlay bool) (*blameEvent, error) {
+	entry, hostPath, err := lookupLayerWithOverlay(layerRoot, targetPath, overlay)
 	if err != nil {
 		return nil, err
 	}
@@ -377,8 +480,14 @@ func advance(st *state, layerRoot, ckptID, targetPath string) (*blameEvent, erro
 		next, change = state{visible: true, rootViewPath: hostPath, ckptID: ckptID}, ChangeTypeModified
 	case entry == layerPresent:
 		next, change = state{visible: true, rootViewPath: hostPath, ckptID: ckptID}, ChangeTypeAdded
-	case entry == layerHidden && st.visible:
-		next, change = state{ckptID: ckptID}, ChangeTypeDeleted
+	case (entry == layerHidden || entry == layerDir) && st.visible:
+		next, change = state{isDir: entry == layerDir, ckptID: ckptID}, ChangeTypeDeleted
+	case entry == layerDir:
+		st.isDir = true
+		return nil, nil
+	case entry == layerHidden:
+		st.isDir = false
+		return nil, nil
 	default:
 		return nil, nil
 	}
@@ -402,61 +511,97 @@ func normalizePath(targetDir string) (string, error) {
 	return "/" + clean, nil
 }
 
-// Entry point for blame
-func (m *Manager) PrintBlame(ckptID, path string) error {
+// BlameChain is the resolved layer chain of a ready checkpoint, reusable across
+// multiple path lookups and safe for concurrent Blame / BlameLines calls.
+type BlameChain struct {
+	m            *Manager
+	targetCkptID string
+	originalDir  string
+	layerIDs     []string
+	budget       *diffBudget
+}
+
+// LoadBlameChain validates ckptID, reads its metadata once, and returns a
+// BlameChain ready to blame one or many paths.
+func (m *Manager) LoadBlameChain(ckptID string) (*BlameChain, error) {
 	if err := validateCheckpointID(ckptID); err != nil {
-		return fmt.Errorf("invalid checkpoint ID %s: %w", ckptID, err)
+		return nil, fmt.Errorf("invalid checkpoint ID %s: %w", ckptID, err)
 	}
 	metadata, err := m.loadMetadata(ckptID)
 	if err != nil {
-		return fmt.Errorf("failed to read metadata for checkpoint %s: %w", ckptID, err)
+		return nil, fmt.Errorf("failed to read metadata for checkpoint %s: %w", ckptID, err)
 	}
 	if metadata.Status != CheckpointStatusReady {
-		return fmt.Errorf("checkpoint %s is not ready (status: %s)", ckptID, metadata.Status)
+		return nil, fmt.Errorf("checkpoint %s is not ready (status: %s)", ckptID, metadata.Status)
 	}
-	normalizedTargetPath, err := normalizePath(path)
-	if err != nil {
-		return err
-	}
+	return &BlameChain{
+		m:            m,
+		targetCkptID: ckptID,
+		originalDir:  metadata.OriginalDir,
+		layerIDs:     append([]string(nil), metadata.LayerIDs...),
+		budget:       newDiffBudget(),
+	}, nil
+}
 
-	ckptIDs := append([]string(nil), metadata.LayerIDs...)
-	originalDir := metadata.OriginalDir
-	// first check through original dir to set up visibility of target path
-	state := &state{
-		visible:      false,
-		rootViewPath: "",
-		ckptID:       "original",
+// walk follows target (normalized) from the original rootfs through each layer
+// using O(1) per-layer component lookup. It returns the state after the base
+// rootfs, the final state at the target checkpoint, and the layer events.
+func (c *BlameChain) walk(target string) (initial state, final state, events []*blameEvent, err error) {
+	st := &state{ckptID: blameOriginID}
+	if _, err := advanceLayer(st, c.originalDir, blameOriginID, target, false); err != nil {
+		return state{}, state{}, nil, err
 	}
-	if _, err := advance(state, originalDir, "original", normalizedTargetPath); err != nil {
-		return err
-	}
-	// then advance through checkpoint layers, collecting what each did to the target
-	var events []*blameEvent
-	for _, ckptID := range ckptIDs {
-		event, err := advance(state, m.checkpointUpperDir(ckptID), ckptID, normalizedTargetPath)
+	initial = *st
+	for _, id := range c.layerIDs {
+		event, err := advanceLayer(st, c.m.checkpointUpperDir(id), id, target, true)
 		if err != nil {
-			return err
+			return state{}, state{}, nil, err
 		}
 		if event != nil {
 			events = append(events, event)
 		}
 	}
-	blamedCkpts, err := buildBlameRecords(events)
+	if len(events) == 0 && st.isDir {
+		return state{}, state{}, nil, fmt.Errorf("path %s is a directory, blame does not support directory targets", target)
+	}
+	return initial, *st, events, nil
+}
+
+// Blame returns the file-level hunk blame for path at the chain's target checkpoint.
+func (c *BlameChain) Blame(path string) (*BlameResult, error) {
+	target, err := normalizePath(path)
+	if err != nil {
+		return nil, err
+	}
+	_, _, events, err := c.walk(target)
+	if err != nil {
+		return nil, err
+	}
+	records, err := buildBlameRecordsWithBudget(events, c.budget)
+	if err != nil {
+		return nil, err
+	}
+	return &BlameResult{
+		TargetPath:   target,
+		TargetCkptID: c.targetCkptID,
+		Records:      records,
+	}, nil
+}
+
+// PrintBlame prints the file-level hunk blame for path as a JSON object.
+func (m *Manager) PrintBlame(ckptID, path string) error {
+	chain, err := m.LoadBlameChain(ckptID)
 	if err != nil {
 		return err
 	}
-
-	result := BlameResult{
-		TargetPath:   normalizedTargetPath,
-		TargetCkptID: ckptID,
-		Records:      blamedCkpts,
+	result, err := chain.Blame(path)
+	if err != nil {
+		return err
 	}
-
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(result); err != nil {
 		return fmt.Errorf("encode JSON to stdout: %w", err)
 	}
-
 	return nil
 }
