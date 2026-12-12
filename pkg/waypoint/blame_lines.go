@@ -2,7 +2,7 @@ package waypoint
 
 // Line-level blame and blame of many paths.
 //
-// The blame walk (checkDir, blame.go) follows one path from the original rootfs
+// The blame walk (advance, blame.go) follows one path from the original rootfs
 // through each layer of a checkpoint's chain and records every change. Line-level
 // blame reuses that walk to collect the path's versions, then diffs consecutive
 // versions line by line (matchLines) to carry each line's origin forward, as
