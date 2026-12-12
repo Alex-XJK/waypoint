@@ -10,7 +10,6 @@ package waypoint
 // checkpoint that introduced it, or "original" for lines of the base rootfs.
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -20,9 +19,6 @@ import (
 
 // blameOriginID names the base rootfs as the origin of a line or version.
 const blameOriginID = "original"
-
-// binarySniffLen is how much of a file is searched for a NUL byte to call it binary (as git does).
-const binarySniffLen = 8000
 
 // BlameVersion is one change of the target path along the chain.
 type BlameVersion struct {
@@ -46,7 +42,7 @@ type BlameLinesResult struct {
 	// Exists is false when the path is absent at the target checkpoint.
 	Exists   bool     `json:"exists"`
 	FileType FileType `json:"file_type,omitempty"`
-	// Binary is true when the target version has a NUL byte in its first 8000 bytes; it has no lines.
+	// Binary is true when the target version counts as binary (isBinaryFile); it has no lines.
 	Binary bool `json:"binary,omitempty"`
 	// Approximate is true when a version pair exceeded the exact diff's budget and was
 	// matched by go-udiff's bounded diff, which can date unchanged lines too late.
@@ -152,6 +148,7 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 		walkErr error
 		present bool
 	)
+	bufs := newCompareBufs()
 	onVersion := func(st state) {
 		if walkErr != nil {
 			return
@@ -172,7 +169,7 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 			cur = nil
 			return
 		}
-		text, fileType, binary, err := readBlameText(st.rootViewPath)
+		text, fileType, binary, err := readBlameText(st.rootViewPath, bufs.left)
 		if err != nil {
 			walkErr = err
 			return
@@ -228,8 +225,9 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 }
 
 // readBlameText reads one version of the target. Non-regular files and binary
-// content are reported without their text.
-func readBlameText(path string) (text string, fileType FileType, binary bool, err error) {
+// content are reported without their text. sniff holds the bytes searched for a
+// NUL byte.
+func readBlameText(path string, sniff []byte) (text string, fileType FileType, binary bool, err error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return "", "", false, fmt.Errorf("lstat file %s: %w", path, err)
@@ -242,14 +240,13 @@ func readBlameText(path string) (text string, fileType FileType, binary bool, er
 	default:
 		return "", FileTypeOther, false, nil
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return "", "", false, fmt.Errorf("read file %s: %w", path, err)
+	if binary, err = isBinaryFile(path, info.Size(), sniff); err != nil || binary {
+		return "", fileType, binary, err
 	}
-	if bytes.IndexByte(data[:min(len(data), binarySniffLen)], 0) >= 0 {
-		return "", fileType, true, nil
+	if text, err = readFileString(path, info.Size()); err != nil {
+		return "", "", false, err
 	}
-	return string(data), fileType, false, nil
+	return text, fileType, false, nil
 }
 
 // PrintBlameMany blames each path from one checkpoint and prints a JSON array with

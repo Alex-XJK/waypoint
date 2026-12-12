@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -212,5 +214,54 @@ func TestBlameLines_FinalNewlineIsAChange(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res.Lines, want) {
 		t.Errorf("lines = %+v, want %+v (git also dates a line whose newline was added)", res.Lines, want)
+	}
+}
+
+func TestBlameLines_FileOverTheSizeLimitIsBinary(t *testing.T) {
+	saved := blameBigFileBytes
+	blameBigFileBytes = 64
+	defer func() { blameBigFileBytes = saved }()
+
+	m, _, upper := newBlameTestChain(t, "c1", "c2")
+	writeTestFile(t, filepath.Join(upper("c1"), "log.txt"), "short\n")
+	writeTestFile(t, filepath.Join(upper("c2"), "log.txt"), strings.Repeat("a long line of text\n", 8))
+
+	res := blameLinesOf(t, m, "c2", "log.txt")
+	if !res.Exists || !res.Binary || res.FileType != FileTypeRegular || res.LineCount != 0 || len(res.Lines) != 0 {
+		t.Errorf("over the limit: exists=%v binary=%v type=%q lines=%d runs=%d, want a binary regular file without lines",
+			res.Exists, res.Binary, res.FileType, res.LineCount, len(res.Lines))
+	}
+	if under := blameLinesOf(t, m, "c1", "log.txt"); under.Binary || under.LineCount != 1 {
+		t.Errorf("under the limit: binary=%v lines=%d, want one text line", under.Binary, under.LineCount)
+	}
+}
+
+// A binary version is recognized from its first bytes, not read whole.
+func TestReadBlameText_BinaryIsNotReadWhole(t *testing.T) {
+	const size = 64 << 20
+	path := filepath.Join(t.TempDir(), "blob")
+	file, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A sparse file: all NUL bytes.
+	if err := file.Truncate(size); err != nil {
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sniff := make([]byte, blameBinarySniffBytes)
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	text, fileType, binary, err := readBlameText(path, sniff)
+	runtime.ReadMemStats(&after)
+
+	if err != nil || !binary || fileType != FileTypeRegular || text != "" {
+		t.Fatalf("readBlameText = %d bytes, %q, binary=%v, %v; want a binary regular file without text", len(text), fileType, binary, err)
+	}
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > size/8 {
+		t.Errorf("readBlameText allocated %d bytes for a %d-byte binary file", allocated, size)
 	}
 }
