@@ -121,6 +121,15 @@ CASES=(
   "blame: large file, one line appended each time|blame $LAST /w/appended.txt"
   "blame: large binary file|blame $LAST /w/data.bin"
 )
+# A baseline from before `blame --lines` is compared on the cases above only.
+if [ -z "$BASELINE_BIN" ] || { "$BASELINE_BIN" blame 2>&1 || true; } | grep -q -e --lines; then
+  CASES+=(
+    "blame --lines: small file|blame $LAST /w/small.txt --lines"
+    "blame --lines: large file touched in every checkpoint|blame $LAST /w/touched.txt --lines"
+    "blame --lines: large file, one line appended each time|blame $LAST /w/appended.txt --lines"
+    "blame --lines: large binary file|blame $LAST /w/data.bin --lines"
+  )
+fi
 BUILDS=("$W")
 [ -z "$BASELINE_BIN" ] || BUILDS=("$BASELINE_BIN" "$W")
 
@@ -151,17 +160,17 @@ stats() {
 
 echo
 if [ -n "$BASELINE_BIN" ]; then
-  printf '%-48s %11s %11s %7s   (median ms; ratio = this / baseline)\n' case baseline this ratio
+  printf '%-56s %11s %11s %7s   (median ms; ratio = this / baseline)\n' case baseline this ratio
 else
-  printf '%-48s %9s %9s %9s   (ms)\n' case median min max
+  printf '%-56s %9s %9s %9s   (ms)\n' case median min max
 fi
 for ((c = 0; c < ${#CASES[@]}; c++)); do
   read -r median min max <<<"$(stats "$WORK/t.$c.$((${#BUILDS[@]} - 1))")"
   if [ -n "$BASELINE_BIN" ]; then
     read -r base _ _ <<<"$(stats "$WORK/t.$c.0")"
-    printf '%-48s %11.1f %11.1f %7.2f\n' "${CASES[c]%%|*}" "$base" "$median" \
+    printf '%-56s %11.1f %11.1f %7.2f\n' "${CASES[c]%%|*}" "$base" "$median" \
       "$(awk -v a="$median" -v b="$base" 'BEGIN { print (b > 0 ? a / b : 0) }')"
   else
-    printf '%-48s %9.1f %9.1f %9.1f\n' "${CASES[c]%%|*}" "$median" "$min" "$max"
+    printf '%-56s %9.1f %9.1f %9.1f\n' "${CASES[c]%%|*}" "$median" "$min" "$max"
   fi
 done
