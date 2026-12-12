@@ -178,10 +178,26 @@ func readFileString(path string, size int64) (string, error) {
 	return content.String(), nil
 }
 
+// modifiedChangeType is the change type of an event that replaces one version
+// of the target with another. A layer that holds a regular file with
+// unchanged content changed only its metadata.
+func modifiedChangeType(event *blameEvent, prevRegular, nextRegular bool, bufs *compareBufs) (ChangeType, error) {
+	if !prevRegular || !nextRegular {
+		return ChangeTypeModified, nil
+	}
+	differ, err := pathsDiffer(event.prev.rootViewPath, event.next.rootViewPath, bufs)
+	if err != nil {
+		return "", err
+	}
+	if !differ {
+		return ChangeTypeMetadata, nil
+	}
+	return ChangeTypeModified, nil
+}
+
 // buildBlameRecord turns an event into its record, with the change as
-// unified-diff lines. A layer that holds a regular file with unchanged
-// content changed only its metadata. A change to or from a binary version is
-// reported without lines, as git log -p does.
+// unified-diff lines. A change to or from a binary version is reported
+// without lines, as git log -p does.
 func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) (BlameCkptRecord, error) {
 	record := BlameCkptRecord{CheckpointID: event.next.ckptID, ChangeType: event.change, LineByLine: []string{}}
 	fail := func(err error) (BlameCkptRecord, error) {
@@ -211,15 +227,10 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 			return record, nil
 		}
 	default:
-		if !prevRegular || !nextRegular {
-			return record, nil
-		}
-		differ, err := pathsDiffer(event.prev.rootViewPath, event.next.rootViewPath, bufs)
-		if err != nil {
+		if record.ChangeType, err = modifiedChangeType(event, prevRegular, nextRegular, bufs); err != nil {
 			return fail(err)
 		}
-		if !differ {
-			record.ChangeType = ChangeTypeMetadata
+		if !prevRegular || !nextRegular || record.ChangeType == ChangeTypeMetadata {
 			return record, nil
 		}
 	}

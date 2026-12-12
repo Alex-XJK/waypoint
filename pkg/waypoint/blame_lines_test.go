@@ -217,6 +217,65 @@ func TestBlameLines_FinalNewlineIsAChange(t *testing.T) {
 	}
 }
 
+// A layer that copies a file up without changing its content is a metadata
+// change, and every change type is the one plain blame reports.
+func TestBlameLines_ChangeTypesMatchPlainBlame(t *testing.T) {
+	m, original, upper := newBlameTestChain(t, "c1", "c2", "c3", "c4", "c5", "c6")
+	writeTestFile(t, filepath.Join(original, "app/main.py"), "a\nb\n")
+	writeTestFile(t, filepath.Join(upper("c1"), "app/main.py"), "a\nb\n")
+	if err := os.Chmod(filepath.Join(upper("c1"), "app/main.py"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(upper("c2"), "app/main.py"), "a\nB\n")
+	// a directory at the path hides the file
+	if err := os.MkdirAll(filepath.Join(upper("c3"), "app/main.py"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(upper("c4"), "app/main.py"), "new\n")
+	if err := os.MkdirAll(filepath.Join(upper("c5"), "app"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("other.py", filepath.Join(upper("c5"), "app/main.py")); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, filepath.Join(upper("c6"), "app/main.py"), "new\n")
+
+	res := blameLinesOf(t, m, "c6", "app/main.py")
+	want := []BlameVersion{
+		{CheckpointID: "c1", ChangeType: ChangeTypeMetadata},
+		{CheckpointID: "c2", ChangeType: ChangeTypeModified},
+		{CheckpointID: "c3", ChangeType: ChangeTypeDeleted},
+		{CheckpointID: "c4", ChangeType: ChangeTypeAdded},
+		{CheckpointID: "c5", ChangeType: ChangeTypeModified},
+		{CheckpointID: "c6", ChangeType: ChangeTypeModified},
+	}
+	if !reflect.DeepEqual(res.Versions, want) {
+		t.Errorf("versions = %+v\nwant       %+v", res.Versions, want)
+	}
+
+	chain, err := m.loadBlameChain("c6")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := chain.blame(m, "app/main.py")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plainVersions []BlameVersion
+	for _, record := range plain.Records {
+		plainVersions = append(plainVersions, BlameVersion{CheckpointID: record.CheckpointID, ChangeType: record.ChangeType})
+	}
+	if !reflect.DeepEqual(res.Versions, plainVersions) {
+		t.Errorf("versions = %+v\nplain blame reports %+v", res.Versions, plainVersions)
+	}
+
+	// The copy in c1 does not take the original lines over.
+	early := blameLinesOf(t, m, "c2", "app/main.py")
+	if want := map[string]int{"original": 1, "c2": 1}; !reflect.DeepEqual(early.Origins, want) {
+		t.Errorf("origins at c2 = %v, want %v", early.Origins, want)
+	}
+}
+
 func TestBlameLines_FileOverTheSizeLimitIsBinary(t *testing.T) {
 	saved := blameBigFileBytes
 	blameBigFileBytes = 64

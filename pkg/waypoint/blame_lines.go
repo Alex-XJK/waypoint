@@ -153,16 +153,6 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 		if walkErr != nil {
 			return
 		}
-		change := ChangeTypeModified
-		switch {
-		case !st.visible:
-			change = ChangeTypeDeleted
-		case !present:
-			change = ChangeTypeAdded
-		}
-		if st.ckptID != blameOriginID {
-			res.Versions = append(res.Versions, BlameVersion{CheckpointID: st.ckptID, ChangeType: change})
-		}
 		present = st.visible
 		res.Binary, res.FileType = false, ""
 		if !st.visible {
@@ -204,11 +194,19 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 		}
 		cur = next
 	}
-	if _, err := c.walk(m, target, onVersion); err != nil {
+	events, err := c.walk(m, target, onVersion)
+	if err != nil {
 		return nil, err
 	}
 	if walkErr != nil {
 		return nil, walkErr
+	}
+	for _, event := range events {
+		change, err := eventChangeType(event, bufs)
+		if err != nil {
+			return nil, err
+		}
+		res.Versions = append(res.Versions, BlameVersion{CheckpointID: event.next.ckptID, ChangeType: change})
 	}
 	res.Exists = present
 	res.LineCount = len(cur)
@@ -222,6 +220,22 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 		res.Lines = append(res.Lines, BlameLineRun{CheckpointID: line.origin, Start: i + 1, Text: []string{text}})
 	}
 	return res, nil
+}
+
+// eventChangeType is the change type that blame reports for event.
+func eventChangeType(event *blameEvent, bufs *compareBufs) (ChangeType, error) {
+	if event.change != ChangeTypeModified {
+		return event.change, nil
+	}
+	_, prevRegular, err := regularSize(event.prev.rootViewPath)
+	if err != nil {
+		return "", err
+	}
+	_, nextRegular, err := regularSize(event.next.rootViewPath)
+	if err != nil {
+		return "", err
+	}
+	return modifiedChangeType(event, prevRegular, nextRegular, bufs)
 }
 
 // readBlameText reads one version of the target. Non-regular files and binary
