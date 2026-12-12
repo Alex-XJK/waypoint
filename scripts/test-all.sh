@@ -18,12 +18,12 @@
 # Requires root and whatever the selected scripts require.
 #
 # Usage:  sudo ./scripts/test-all.sh [name...]
-#   names: basic diff private-network search-workflow (the default set), and
-#          ns-last-pid, which needs our CRIU build.
+#   names: basic diff blame private-network search-workflow (the default set),
+#          and ns-last-pid, which needs our CRIU build.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-DEFAULT_TESTS=(basic diff private-network search-workflow)
+DEFAULT_TESTS=(basic diff blame private-network search-workflow)
 TEST_TIMEOUT="${TEST_TIMEOUT:-900}"
 LEAK_WAIT="${LEAK_WAIT:-15}"
 
