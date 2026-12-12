@@ -145,6 +145,7 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 	}
 	var (
 		cur     []lineOrigin // lines of the latest text version; nil when the path is absent or not text
+		curText string       // content of that version
 		walkErr error
 		present bool
 	)
@@ -169,6 +170,10 @@ func (c *blameChain) blameLines(m *Manager, path string) (*BlameLinesResult, err
 			cur = nil
 			return
 		}
+		if cur != nil && text == curText {
+			return // same content: every line keeps its origin
+		}
+		curText = text
 		lines := splitLines(text)
 		next := make([]lineOrigin, len(lines))
 		if cur == nil {
