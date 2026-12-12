@@ -109,6 +109,7 @@ func TestMatchLines_Cases(t *testing.T) {
 		{[]string{"a", "b", "c"}, []string{"a", "x", "c"}, []int{0, -1, 2}},
 		{[]string{"a", "b"}, []string{"x", "y"}, []int{-1, -1}},
 		{[]string{"a", "b", "c"}, []string{"c", "a"}, []int{-1, 0}},
+		{[]string{"\n", "\n"}, []string{"\n", "  \n", "\n"}, []int{0, -1, 1}},
 	} {
 		got, exact := matchLines(tc.before, tc.after)
 		if !exact || !reflect.DeepEqual(got, tc.want) {
@@ -131,6 +132,29 @@ func TestMatchLines_BudgetFallsBackToBoundedDiff(t *testing.T) {
 	match, exact := matchLines(before, after)
 	if exact {
 		t.Fatalf("expected the budget to run out")
+	}
+	checkMatch(t, before, after, match)
+}
+
+func TestMatchLinesWithBudget_ChargesSharedBudget(t *testing.T) {
+	r := rand.New(rand.NewSource(5))
+	before := randomLines(r, 120, 4)
+	after := randomLines(r, 120, 4)
+
+	budget := 10_000_000
+	_, exact := matchLinesWithBudget(before, after, &budget)
+	if !exact {
+		t.Fatal("expected exact match with large budget")
+	}
+	spent := 10_000_000 - budget
+	if spent <= 0 {
+		t.Fatalf("expected budget to be charged, spent = %d", spent)
+	}
+
+	tight := spent - 1
+	match, exact := matchLinesWithBudget(before, after, &tight)
+	if exact {
+		t.Fatal("expected tight shared budget to fall back to approximate")
 	}
 	checkMatch(t, before, after, match)
 }

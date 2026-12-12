@@ -2,18 +2,18 @@ package waypoint
 
 // Exact line matching for line-level blame.
 //
-// go-udiff's line diff bounds its search depth, so for files with many edits it can
-// report unchanged lines as deleted and re-inserted. Blame would then date those
-// lines to the later checkpoint. matchLines computes exact longest common
-// subsequences instead (Myers' O(ND) algorithm with the linear-space middle-snake
-// bisection, as in diff-match-patch), and falls back to go-udiff only past a work
-// budget.
+// go-udiff's line diff bounds its search depth (maxDiffs = 100), so for files
+// with many edits it can report unchanged lines as deleted and re-inserted.
+// Blame would then date those lines to the later checkpoint. matchLines computes
+// exact longest common subsequences instead (Myers' O(ND) algorithm with the
+// linear-space middle-snake bisection, as in diff-match-patch), and falls back
+// to go-udiff only past a work budget.
 //
-// A plain longest common subsequence counts a blank line as much as a line of code,
-// so in a rewritten file it can keep scattered blank lines instead of a real line
-// that survived (we saw it trade `def attack(...)` for two blank lines). matchLines
-// therefore first keeps as many non-blank lines as possible, then matches the
-// remaining lines inside each gap between them.
+// A plain longest common subsequence counts a blank line as much as a line of
+// code, so in a rewritten file it can keep scattered blank lines instead of a
+// real line that survived. matchLines therefore first keeps as many non-blank
+// lines as possible, then matches the remaining lines inside each gap between
+// them.
 
 import (
 	"strings"
@@ -21,15 +21,16 @@ import (
 	"github.com/aymanbagabas/go-udiff/lcs"
 )
 
-// lineMatchBudget bounds the diagonal steps of one exact match, about 10 s of
-// work; past it, matchLines falls back to go-udiff's bounded diff and reports
-// the result as approximate. A 32,000-line file with a quarter of its lines
-// changed needs about 1.5e8. Variable so tests can lower it.
+// lineMatchBudget bounds the diagonal steps of exact matching for one
+// blame-lines trace, about 10 s of work; past it, matchLinesWithBudget falls
+// back to go-udiff's bounded diff and reports the result as approximate. A
+// 32,000-line file with a quarter of its lines changed needs about 1.5e8.
+// Variable so tests can lower it.
 var lineMatchBudget = 1_000_000_000
 
-// splitLines splits file content into lines that keep their "\n" terminators, so
-// that adding or removing the final newline changes the last line, as in git. A
-// trailing newline does not add an empty line.
+// splitLines splits file content into lines that keep their "\n" terminators,
+// so that adding or removing the final newline changes the last line, as in
+// git. A trailing newline does not add an empty line.
 func splitLines(content string) []string {
 	if content == "" {
 		return nil
@@ -41,106 +42,106 @@ func splitLines(content string) []string {
 	return lines
 }
 
-// matchLines returns, for each line of after, the index of the line of before it
-// is kept from, or -1 if it was inserted. The kept lines are in order. When exact
-// is true, the kept non-blank lines are a longest common subsequence of the
-// non-blank lines, and within each gap between two of them the kept lines are a
-// longest common subsequence of that gap. When the work budget runs out, the
-// whole match comes from go-udiff's bounded diff and exact is false.
+// matchLines returns, for each line of after, the index of the line of before
+// it is kept from, or -1 if it was inserted. The kept lines are in order. When
+// exact is true, the kept non-blank lines are a longest common subsequence of
+// the non-blank lines, and within each gap between two of them the kept lines
+// are a longest common subsequence of that gap. When the work budget runs out,
+// the whole match comes from go-udiff's bounded diff and exact is false.
 func matchLines(before, after []string) (match []int, exact bool) {
 	budget := lineMatchBudget
+	return matchLinesWithBudget(before, after, &budget)
+}
+
+// matchLinesWithBudget is matchLines charging a caller-owned work budget, so a
+// multi-version trace bounds its combined exact-match work.
+func matchLinesWithBudget(before, after []string, budget *int) (match []int, exact bool) {
 	match = make([]int, len(after))
 	for i := range match {
 		match[i] = -1
 	}
-
-	// 1. anchor on the non-blank lines
-	sigA, sigB := nonBlankIndexes(before), nonBlankIndexes(after)
-	sigMatch, ok := matchSeq(pick(before, sigA), pick(after, sigB), &budget)
-	if !ok {
-		return boundedMatch(before, after), false
-	}
-	for j, i := range sigMatch {
-		if i >= 0 {
-			match[sigB[j]] = sigA[i]
-		}
+	if len(before) == 0 || len(after) == 0 {
+		return match, true
 	}
 
-	// 2. match all lines inside each gap between consecutive anchors
-	aLo, bLo := 0, 0
-	fill := func(aHi, bHi int) bool {
-		gap, ok := matchSeq(before[aLo:aHi], after[bLo:bHi], &budget)
+	// Intern all lines once so both the non-blank pass and every gap compare
+	// integer IDs without rebuilding string maps.
+	ids := make(map[string]int, len(before)+len(after))
+	internLine := func(line string) int {
+		id, ok := ids[line]
 		if !ok {
-			return false
+			id = len(ids)
+			ids[line] = id
 		}
-		for j, i := range gap {
+		return id
+	}
+
+	aIDs := make([]int, len(before))
+	var sigA, sigAIDs []int
+	for i, line := range before {
+		id := internLine(line)
+		aIDs[i] = id
+		if strings.TrimSpace(line) != "" {
+			sigA = append(sigA, i)
+			sigAIDs = append(sigAIDs, id)
+		}
+	}
+
+	bIDs := make([]int, len(after))
+	var sigB, sigBIDs []int
+	for j, line := range after {
+		id := internLine(line)
+		bIDs[j] = id
+		if strings.TrimSpace(line) != "" {
+			sigB = append(sigB, j)
+			sigBIDs = append(sigBIDs, id)
+		}
+	}
+
+	m := lineMatcher{budget: *budget}
+
+	// 1. Anchor on the non-blank lines.
+	if len(sigA) > 0 && len(sigB) > 0 {
+		sigMatch := make([]int, len(sigB))
+		for j := range sigMatch {
+			sigMatch[j] = -1
+		}
+		m.a, m.b, m.match = sigAIDs, sigBIDs, sigMatch
+		if !m.diff(0, len(sigAIDs), 0, len(sigBIDs)) {
+			*budget = m.budget
+			return boundedMatch(before, after), false
+		}
+		for j, i := range sigMatch {
 			if i >= 0 {
-				match[bLo+j] = aLo + i
+				match[sigB[j]] = sigA[i]
 			}
 		}
-		return true
 	}
+
+	// 2. Match all lines inside each non-empty gap between consecutive anchors.
+	m.a, m.b, m.match = aIDs, bIDs, match
+	aLo, bLo := 0, 0
 	for j := 0; j < len(after); j++ {
 		if match[j] < 0 {
 			continue
 		}
-		if !fill(match[j], j) {
+		aHi, bHi := match[j], j
+		if aLo < aHi && bLo < bHi {
+			if !m.diff(aLo, aHi, bLo, bHi) {
+				*budget = m.budget
+				return boundedMatch(before, after), false
+			}
+		}
+		aLo, bLo = aHi+1, bHi+1
+	}
+	if aLo < len(before) && bLo < len(after) {
+		if !m.diff(aLo, len(before), bLo, len(after)) {
+			*budget = m.budget
 			return boundedMatch(before, after), false
 		}
-		aLo, bLo = match[j]+1, j+1
 	}
-	if !fill(len(before), len(after)) {
-		return boundedMatch(before, after), false
-	}
-	return match, true
-}
-
-func nonBlankIndexes(lines []string) []int {
-	var idx []int
-	for i, line := range lines {
-		if strings.TrimSpace(line) != "" {
-			idx = append(idx, i)
-		}
-	}
-	return idx
-}
-
-func pick(lines []string, idx []int) []string {
-	out := make([]string, len(idx))
-	for k, i := range idx {
-		out[k] = lines[i]
-	}
-	return out
-}
-
-// matchSeq matches before against after by an exact longest common subsequence,
-// charging budget. It returns false when the budget runs out.
-func matchSeq(before, after []string, budget *int) ([]int, bool) {
-	ids := make(map[string]int, len(before)+len(after))
-	intern := func(lines []string) []int {
-		out := make([]int, len(lines))
-		for i, line := range lines {
-			id, ok := ids[line]
-			if !ok {
-				id = len(ids)
-				ids[line] = id
-			}
-			out[i] = id
-		}
-		return out
-	}
-	m := &lineMatcher{
-		a:      intern(before),
-		b:      intern(after),
-		match:  make([]int, len(after)),
-		budget: *budget,
-	}
-	for i := range m.match {
-		m.match[i] = -1
-	}
-	ok := m.diff(0, len(m.a), 0, len(m.b))
 	*budget = m.budget
-	return m.match, ok
+	return match, true
 }
 
 // boundedMatch converts go-udiff's (bounded) line diff into a match array.
@@ -166,6 +167,20 @@ type lineMatcher struct {
 	a, b   []int
 	match  []int
 	budget int
+	// Reusable bisect scratch buffers; every entry is -1 outside an active bisect call.
+	v1, v2 []int
+}
+
+func (m *lineMatcher) ensureScratch(vLength int) {
+	if len(m.v1) >= vLength {
+		return
+	}
+	v1 := make([]int, vLength)
+	v2 := make([]int, vLength)
+	for i := range v1 {
+		v1[i], v2[i] = -1, -1
+	}
+	m.v1, m.v2 = v1, v2
 }
 
 // diff matches a[aLo:aHi] against b[bLo:bHi]. It returns false if the budget ran out.
@@ -219,19 +234,30 @@ func (m *lineMatcher) bisect(aLo, aHi, bLo, bHi int) (x, y int, found, ok bool) 
 	maxD := (n + mm + 1) / 2
 	vOffset := maxD
 	vLength := 2 * maxD
-	v1 := make([]int, vLength)
-	v2 := make([]int, vLength)
-	for i := range v1 {
-		v1[i], v2[i] = -1, -1
+	m.ensureScratch(vLength)
+	v1, v2 := m.v1[:vLength], m.v2[:vLength]
+
+	maxTouched := 1
+	reset := func() {
+		lo := vOffset - maxTouched
+		hi := vOffset + maxTouched
+		for i := lo; i <= hi; i++ {
+			v1[i], v2[i] = -1, -1
+		}
 	}
+
 	v1[vOffset+1], v2[vOffset+1] = 0, 0
 	delta := n - mm
 	// With an odd delta the forward path detects the overlap, else the reverse one.
 	front := delta%2 != 0
 	k1start, k1end, k2start, k2end := 0, 0, 0, 0
 	for d := 0; d < maxD; d++ {
+		if d > maxTouched {
+			maxTouched = d
+		}
 		m.budget -= 2*d + 2
 		if m.budget < 0 {
+			reset()
 			return 0, 0, false, false
 		}
 		for k1 := -d + k1start; k1 <= d-k1end; k1 += 2 {
@@ -256,6 +282,7 @@ func (m *lineMatcher) bisect(aLo, aHi, bLo, bHi int) (x, y int, found, ok bool) 
 				k2Offset := vOffset + delta - k1
 				if k2Offset >= 0 && k2Offset < vLength && v2[k2Offset] != -1 {
 					if x1 >= n-v2[k2Offset] { // mirror x2 onto the forward coordinates
+						reset()
 						return aLo + x1, bLo + y1, true, true
 					}
 				}
@@ -285,11 +312,13 @@ func (m *lineMatcher) bisect(aLo, aHi, bLo, bHi int) (x, y int, found, ok bool) 
 					x1 := v1[k1Offset]
 					y1 := vOffset + x1 - k1Offset
 					if x1 >= n-x2 {
+						reset()
 						return aLo + x1, bLo + y1, true, true
 					}
 				}
 			}
 		}
 	}
+	reset()
 	return 0, 0, false, true
 }
