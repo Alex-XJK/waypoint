@@ -11,7 +11,6 @@ package waypoint
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -906,22 +905,4 @@ func (c *BlameChain) BlameBatch(paths []string, lines bool, emit func(path strin
 		}
 	}
 	return emitErr
-}
-
-// PrintBlame prints the file-level hunk blame for path as a JSON object.
-func (m *Manager) PrintBlame(ckptID, path string) error {
-	chain, err := m.LoadBlameChain(ckptID)
-	if err != nil {
-		return err
-	}
-	result, err := chain.Blame(path)
-	if err != nil {
-		return err
-	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(result); err != nil {
-		return fmt.Errorf("encode JSON to stdout: %w", err)
-	}
-	return nil
 }
