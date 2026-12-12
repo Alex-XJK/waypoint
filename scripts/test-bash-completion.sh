@@ -219,7 +219,15 @@ complete_words waypoint blame demo-session c
 exactly c-alpha c.beta
 complete_words waypoint blame demo-session c-alpha ''
 empty
+complete_words waypoint blame demo-session c-alpha --
+exactly --lines --paths-from
 complete_words waypoint blame demo-session c-alpha /app/main.py ''
+empty
+complete_words waypoint blame demo-session c-alpha /app/main.py --
+exactly --lines --paths-from
+complete_words waypoint blame demo-session c-alpha /app/main.py --lines --p
+exactly --paths-from
+complete_words waypoint blame demo-session c-alpha -- --
 empty
 for command in exec fork-exec snapshot; do
     complete_words waypoint "$command" demo-session worker

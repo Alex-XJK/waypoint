@@ -177,6 +177,21 @@ Two binaries, one library:
   `InitEnvironment` through the merged view). The sandbox `/dev` is built
   entirely at session start by `bash_init`'s `mountDeviceRuntime` — see the
   `init --shell` walkthrough.
+- `blame.go` — file-level hunk blame and line-level blame (`--lines`):
+  `LoadBlameChain` resolves a ready checkpoint's base rootfs and ancestor layer
+  chain once (`BlameChain`), `lookupLayer` / `advance` inspect each OverlayFS
+  upper layer in O(1) per path component (handling whiteouts, opaque
+  directories, and directory targets without following symlinks), `Blame` builds
+  unified-diff records concurrently with a shared 64 MiB `diffBudget` and
+  binary/metadata detection, `BlameLines` traces surviving line origins backward
+  from the target version with early termination, and `BlameBatch` fans out
+  multi-path blame across `compareWorkers` while emitting results in input order.
+  CLI flag parsing, `--paths-from` reading, and JSON formatting live in
+  `cmd/waypoint/blame.go`.
+- `linematch.go` — pure-algorithm exact line matching for `BlameLines`: interns
+  lines once, anchors on non-blank lines with Myers' O(ND) linear-space
+  middle-snake bisection, fills non-empty gaps between anchors, and falls back
+  to `go-udiff`'s bounded diff when a caller-owned work budget runs out.
 
 ## On-disk layout
 
