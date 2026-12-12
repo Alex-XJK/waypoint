@@ -5,9 +5,9 @@ package waypoint
 // LoadBlameChain resolves a checkpoint's base rootfs and ancestor layer chain
 // once. Blame follows one path through each layer with O(1) per-layer component
 // lookup (lookupLayer / advance) and builds unified-diff records concurrently.
-// BlameLines reuses the same layer walk to collect versions and annotates every
-// line of the target version with the checkpoint that introduced it ("original"
-// for lines of the base rootfs).
+// BlameLines reuses the same layer walk to collect versions, then traces line
+// origins backward from the target version using matchLines, stopping early
+// once all lines are attributed or a deletion/binary boundary is reached.
 
 import (
 	"bytes"
@@ -67,9 +67,9 @@ type BlameLinesResult struct {
 	// Binary is true when the target version counts as binary (NUL byte in the
 	// first 8000 bytes or size over 512 MiB); it has no lines.
 	Binary bool `json:"binary,omitempty"`
-	// Approximate is true when a version pair exceeded the exact diff's budget
-	// and fell back to go-udiff's bounded diff, which can date unchanged lines
-	// too late.
+	// Approximate is true when a version pair used to trace surviving lines
+	// exceeded the exact diff's budget and fell back to go-udiff's bounded diff,
+	// which can date unchanged lines too late.
 	Approximate bool           `json:"approximate,omitempty"`
 	LineCount   int            `json:"line_count"`
 	Origins     map[string]int `json:"origins"`
@@ -605,32 +605,27 @@ func (m *Manager) LoadBlameChain(ckptID string) (*BlameChain, error) {
 }
 
 // walk follows target (normalized) from the original rootfs through each layer
-// using O(1) per-layer component lookup.
-func (c *BlameChain) walk(target string, onVersion func(state)) ([]*blameEvent, error) {
+// using O(1) per-layer component lookup. It returns the state after the base
+// rootfs, the final state at the target checkpoint, and the layer events.
+func (c *BlameChain) walk(target string) (initial state, final state, events []*blameEvent, err error) {
 	st := &state{ckptID: blameOriginID}
 	if _, err := advanceLayer(st, c.originalDir, blameOriginID, target, false); err != nil {
-		return nil, err
+		return state{}, state{}, nil, err
 	}
-	if onVersion != nil && st.visible {
-		onVersion(*st)
-	}
-	var events []*blameEvent
+	initial = *st
 	for _, id := range c.layerIDs {
 		event, err := advanceLayer(st, c.m.checkpointUpperDir(id), id, target, true)
 		if err != nil {
-			return nil, err
+			return state{}, state{}, nil, err
 		}
 		if event != nil {
 			events = append(events, event)
-			if onVersion != nil {
-				onVersion(*st)
-			}
 		}
 	}
 	if len(events) == 0 && st.isDir {
-		return nil, fmt.Errorf("path %s is a directory, blame does not support directory targets", target)
+		return state{}, state{}, nil, fmt.Errorf("path %s is a directory, blame does not support directory targets", target)
 	}
-	return events, nil
+	return initial, *st, events, nil
 }
 
 // Blame returns the file-level hunk blame for path at the chain's target checkpoint.
@@ -639,7 +634,7 @@ func (c *BlameChain) Blame(path string) (*BlameResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	events, err := c.walk(target, nil)
+	_, _, events, err := c.walk(target)
 	if err != nil {
 		return nil, err
 	}
@@ -654,151 +649,267 @@ func (c *BlameChain) Blame(path string) (*BlameResult, error) {
 	}, nil
 }
 
-// lineOrigin is a line of the current version and the checkpoint that introduced it.
-type lineOrigin struct {
-	text   string
-	origin string
-}
-
-// readBlameText reads one version of the target without loading binary or
-// oversized files into memory.
-func readBlameText(path string, sniff []byte, budget *diffBudget) (text string, fileType FileType, binary bool, err error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return "", "", false, fmt.Errorf("lstat file %s: %w", path, err)
-	}
-	fileType = getFileType(info.Mode())
-	if fileType != FileTypeRegular {
-		return "", fileType, false, nil
-	}
-	sf, binary, err := openAndSniff(path, info.Size(), sniff)
-	if err != nil || binary {
-		return "", fileType, binary, err
-	}
-	release := budget.acquire(info.Size())
-	text, err = sf.readString(path, info.Size())
-	release()
-	if err != nil {
-		return "", "", false, err
-	}
-	return text, fileType, false, nil
-}
-
 // BlameLines annotates every line of path's version at the chain's target
 // checkpoint with the checkpoint that introduced it ("original" for lines of
 // the base rootfs).
+//
+// Versions are collected from the cheap O(1) layer walk; line origins are then
+// traced backward from the target version so deleted, binary, symlink, or
+// overwritten history is skipped without reading or diffing dead versions.
 func (c *BlameChain) BlameLines(path string) (*BlameLinesResult, error) {
 	target, err := normalizePath(path)
 	if err != nil {
 		return nil, err
 	}
-	res := &BlameLinesResult{
-		TargetPath:   target,
-		TargetCkptID: c.targetCkptID,
-		Versions:     []BlameVersion{},
-		Origins:      map[string]int{},
-		Lines:        []BlameLineRun{},
-	}
-	var (
-		cur     []lineOrigin // lines of the latest text version; nil when the path is absent or not text
-		curText string       // content of that version
-		walkErr error
-		present bool
-	)
-	bufs := newCompareBufs()
-	lineBudget := lineMatchBudget
-	onVersion := func(st state) {
-		if walkErr != nil {
-			return
-		}
-		present = st.visible
-		res.Binary, res.FileType = false, ""
-		if !st.visible {
-			cur = nil
-			return
-		}
-		text, fileType, binary, err := readBlameText(st.rootViewPath, bufs.left, c.budget)
-		if err != nil {
-			walkErr = err
-			return
-		}
-		res.FileType, res.Binary = fileType, binary
-		if fileType != FileTypeRegular || binary {
-			cur = nil
-			return
-		}
-		if cur != nil && text == curText {
-			return // same content: every line keeps its origin
-		}
-		curText = text
-		lines := splitLines(text)
-		next := make([]lineOrigin, len(lines))
-		if cur == nil {
-			for i, line := range lines {
-				next[i] = lineOrigin{text: line, origin: st.ckptID}
-			}
-		} else {
-			prev := make([]string, len(cur))
-			for i := range cur {
-				prev[i] = cur[i].text
-			}
-			match, exact := matchLinesWithBudget(prev, lines, &lineBudget)
-			if !exact {
-				res.Approximate = true
-			}
-			for i, line := range lines {
-				origin := st.ckptID
-				if match[i] >= 0 {
-					origin = cur[match[i]].origin
-				}
-				next[i] = lineOrigin{text: line, origin: origin}
-			}
-		}
-		cur = next
-	}
-	events, err := c.walk(target, onVersion)
+	_, finalSt, events, err := c.walk(target)
 	if err != nil {
 		return nil, err
 	}
-	if walkErr != nil {
-		return nil, walkErr
+
+	res := &BlameLinesResult{
+		TargetPath:   target,
+		TargetCkptID: c.targetCkptID,
+		Versions:     make([]BlameVersion, len(events)),
+		Exists:       finalSt.visible,
+		Origins:      map[string]int{},
+		Lines:        []BlameLineRun{},
 	}
-	for _, event := range events {
-		change, err := eventChangeType(event, bufs)
+
+	bufs := newCompareBufs()
+	for i, ev := range events {
+		change, err := eventChangeType(ev, bufs)
 		if err != nil {
 			return nil, err
 		}
-		res.Versions = append(res.Versions, BlameVersion{CheckpointID: event.next.ckptID, ChangeType: change})
+		res.Versions[i] = BlameVersion{CheckpointID: ev.next.ckptID, ChangeType: change}
 	}
-	res.Exists = present
-	res.LineCount = len(cur)
-	for i, line := range cur {
-		res.Origins[line.origin]++
-		text := strings.TrimSuffix(line.text, "\n")
-		if n := len(res.Lines); n > 0 && res.Lines[n-1].CheckpointID == line.origin {
+
+	if !finalSt.visible {
+		return res, nil
+	}
+
+	finalInfo, err := os.Lstat(finalSt.rootViewPath)
+	if err != nil {
+		return nil, fmt.Errorf("lstat file %s: %w", finalSt.rootViewPath, err)
+	}
+	res.FileType = getFileType(finalInfo.Mode())
+	if res.FileType != FileTypeRegular {
+		return res, nil
+	}
+
+	curSize := finalInfo.Size()
+	curSniff, binary, err := openAndSniff(finalSt.rootViewPath, curSize, bufs.left)
+	if err != nil {
+		return nil, err
+	}
+	if binary {
+		res.Binary = true
+		return res, nil
+	}
+	releaseTarget := c.budget.acquire(curSize)
+	curText, err := curSniff.readString(finalSt.rootViewPath, curSize)
+	releaseTarget()
+	if err != nil {
+		return nil, err
+	}
+
+	targetLines := splitLines(curText)
+	res.LineCount = len(targetLines)
+	if len(targetLines) == 0 {
+		return res, nil
+	}
+
+	// Trace origins backward from the target version so we stop as soon as every
+	// surviving line is attributed or a deletion / non-text boundary is hit.
+	curLines := targetLines
+	origins := make([]string, len(targetLines))
+	pos := make([]int, len(targetLines))
+	for t := range pos {
+		pos[t] = t
+	}
+	unresolved := len(targetLines)
+	assignRemaining := func(ckptID string) {
+		for t, o := range origins {
+			if o == "" {
+				origins[t] = ckptID
+			}
+		}
+		unresolved = 0
+	}
+
+	lineBudget := lineMatchBudget
+	for i := len(events) - 1; i >= 0 && unresolved > 0; i-- {
+		ev := events[i]
+		ver := res.Versions[i]
+		ckpt := ev.next.ckptID
+
+		switch ver.ChangeType {
+		case ChangeTypeMetadata:
+			continue
+		case ChangeTypeAdded, ChangeTypeDeleted:
+			assignRemaining(ckpt)
+		default: // ChangeTypeModified
+			prevInfo, err := os.Lstat(ev.prev.rootViewPath)
+			if err != nil {
+				return nil, fmt.Errorf("lstat file %s: %w", ev.prev.rootViewPath, err)
+			}
+			if getFileType(prevInfo.Mode()) != FileTypeRegular {
+				assignRemaining(ckpt)
+				break
+			}
+			prevSize := prevInfo.Size()
+			prevSniff, prevBinary, err := openAndSniff(ev.prev.rootViewPath, prevSize, bufs.right)
+			if err != nil {
+				return nil, err
+			}
+			if prevBinary {
+				assignRemaining(ckpt)
+				break
+			}
+			releaseStep := c.budget.acquire(prevSize + curSize)
+			prevText, err := prevSniff.readString(ev.prev.rootViewPath, prevSize)
+			if err != nil {
+				releaseStep()
+				return nil, err
+			}
+			prevLines := splitLines(prevText)
+			match, exact := matchLinesWithBudget(prevLines, curLines, &lineBudget)
+			releaseStep()
+			if !exact {
+				res.Approximate = true
+			}
+			for t, o := range origins {
+				if o != "" {
+					continue
+				}
+				if p := match[pos[t]]; p >= 0 {
+					pos[t] = p
+				} else {
+					origins[t] = ckpt
+					unresolved--
+				}
+			}
+			curLines = prevLines
+			curSize = prevSize
+		}
+	}
+	if unresolved > 0 {
+		assignRemaining(blameOriginID)
+	}
+
+	for i, raw := range targetLines {
+		origin := origins[i]
+		res.Origins[origin]++
+		text := strings.TrimSuffix(raw, "\n")
+		if n := len(res.Lines); n > 0 && res.Lines[n-1].CheckpointID == origin {
 			res.Lines[n-1].Text = append(res.Lines[n-1].Text, text)
 			continue
 		}
-		res.Lines = append(res.Lines, BlameLineRun{CheckpointID: line.origin, Start: i + 1, Text: []string{text}})
+		res.Lines = append(res.Lines, BlameLineRun{CheckpointID: origin, Start: i + 1, Text: []string{text}})
 	}
 	return res, nil
 }
 
-// BlameBatch runs Blame or BlameLines across paths and invokes emit in input
-// order. A per-path error is delivered to emit rather than aborting the batch;
-// returning a non-nil error from emit stops the batch and returns that error.
+// BlameBatch runs Blame or BlameLines across paths using up to compareWorkers
+// goroutines with a bounded in-flight window and calls emit strictly in input
+// order on the caller's goroutine. A per-path error is delivered to emit rather
+// than aborting the batch; returning a non-nil error from emit stops the batch
+// and returns that error.
 func (c *BlameChain) BlameBatch(paths []string, lines bool, emit func(path string, result any, err error) error) error {
-	for _, path := range paths {
-		var res any
-		var err error
+	if len(paths) == 0 {
+		return nil
+	}
+	runOne := func(path string) (any, error) {
 		if lines {
-			res, err = c.BlameLines(path)
-		} else {
-			res, err = c.Blame(path)
+			return c.BlameLines(path)
 		}
-		if err := emit(path, res, err); err != nil {
-			return err
+		return c.Blame(path)
+	}
+	if len(paths) == 1 || compareWorkers <= 1 {
+		for _, path := range paths {
+			res, err := runOne(path)
+			if err := emit(path, res, err); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	type batchItem struct {
+		index  int
+		path   string
+		result any
+		err    error
+	}
+	workers := min(compareWorkers, len(paths))
+	window := min(len(paths), workers*2)
+	slots := make(chan struct{}, window)
+	jobs := make(chan int, window)
+	done := make(chan batchItem, window)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	cancel := func() { stopOnce.Do(func() { close(stop) }) }
+
+	go func() {
+		defer close(jobs)
+		for i := range paths {
+			select {
+			case slots <- struct{}{}:
+			case <-stop:
+				return
+			}
+			select {
+			case jobs <- i:
+			case <-stop:
+				return
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				select {
+				case <-stop:
+					continue
+				default:
+				}
+				res, err := runOne(paths[i])
+				done <- batchItem{index: i, path: paths[i], result: res, err: err}
+			}
+		}()
+	}
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	pending := make(map[int]batchItem, window)
+	next := 0
+	var emitErr error
+	for item := range done {
+		if emitErr != nil {
+			continue
+		}
+		pending[item.index] = item
+		for {
+			it, ok := pending[next]
+			if !ok {
+				break
+			}
+			delete(pending, next)
+			next++
+			<-slots
+			if emitErr == nil {
+				if err := emit(it.path, it.result, it.err); err != nil {
+					emitErr = err
+					cancel()
+				}
+			}
 		}
 	}
-	return nil
+	return emitErr
 }

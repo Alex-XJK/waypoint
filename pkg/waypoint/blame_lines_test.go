@@ -2,6 +2,9 @@ package waypoint
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -329,5 +332,134 @@ func TestBlameLines_BinaryIsNotReadWhole(t *testing.T) {
 	}
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > size/8 {
 		t.Errorf("BlameLines allocated %d bytes for a %d-byte binary file", allocated, size)
+	}
+}
+
+func TestBlameLines_RecreatedFileClearsApproximate(t *testing.T) {
+	saved := lineMatchBudget
+	lineMatchBudget = 5
+	defer func() { lineMatchBudget = saved }()
+
+	m, original, upper := newBlameTestChain(t, "c1", "c2", "c3")
+	r := rand.New(rand.NewSource(7))
+	writeTestFile(t, filepath.Join(original, "f"), strings.Join(randomLines(r, 200, 4), "\n")+"\n")
+	writeTestFile(t, filepath.Join(upper("c1"), "f"), strings.Join(randomLines(r, 200, 4), "\n")+"\n")
+	writeTestCharacterDeviceWhiteout(t, filepath.Join(upper("c2"), "f"))
+	writeTestFile(t, filepath.Join(upper("c3"), "f"), "fresh\n")
+
+	beforeDelete := blameLinesOf(t, m, "c1", "/f")
+	if !beforeDelete.Approximate {
+		t.Fatalf("expected c1 to exceed tiny budget and report Approximate=true")
+	}
+
+	res := blameLinesOf(t, m, "c3", "/f")
+	if res.Approximate {
+		t.Errorf("recreated file inherited Approximate=true from pre-deletion history: %+v", res)
+	}
+	if want := map[string]int{"c3": 1}; !reflect.DeepEqual(res.Origins, want) {
+		t.Errorf("origins = %v, want %v", res.Origins, want)
+	}
+
+	gone := blameLinesOf(t, m, "c2", "/f")
+	if gone.Exists || gone.Approximate || gone.LineCount != 0 || len(gone.Lines) != 0 {
+		t.Errorf("deleted file reported lines or approximate: %+v", gone)
+	}
+}
+
+func TestBlameLines_EarlyStopSkipsOverwrittenHistory(t *testing.T) {
+	saved := lineMatchBudget
+	lineMatchBudget = 10
+	defer func() { lineMatchBudget = saved }()
+
+	m, original, upper := newBlameTestChain(t, "c1", "c2")
+	r := rand.New(rand.NewSource(9))
+	writeTestFile(t, filepath.Join(original, "f"), strings.Join(randomLines(r, 200, 4), "\n")+"\n")
+	writeTestFile(t, filepath.Join(upper("c1"), "f"), strings.Join(randomLines(r, 200, 4), "\n")+"\n")
+	writeTestFile(t, filepath.Join(upper("c2"), "f"), "completely-new-line\n")
+
+	res := blameLinesOf(t, m, "c2", "/f")
+	if res.Approximate {
+		t.Errorf("expected early stop at c2 without diffing original->c1, got Approximate=true")
+	}
+	if want := map[string]int{"c2": 1}; !reflect.DeepEqual(res.Origins, want) {
+		t.Errorf("origins = %v, want %v", res.Origins, want)
+	}
+}
+
+func TestBlameBatch_ConcurrentPreservesOrderAndErrors(t *testing.T) {
+	m, original, upper := newBlameTestChain(t, "c1")
+	var paths []string
+	for i := 0; i < 16; i++ {
+		name := fmt.Sprintf("dir/f%02d.txt", i)
+		writeTestFile(t, filepath.Join(original, name), fmt.Sprintf("orig %d\n", i))
+		writeTestFile(t, filepath.Join(upper("c1"), name), fmt.Sprintf("orig %d\nnew %d\n", i, i))
+		paths = append(paths, "/"+name)
+	}
+	paths = append(paths, "/", "/dir", "/absent.txt")
+
+	chain, err := m.LoadBlameChain("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	saved := compareWorkers
+	defer func() { compareWorkers = saved }()
+	for _, workers := range []int{1, 3, 8} {
+		compareWorkers = workers
+		for _, lines := range []bool{false, true} {
+			var gotPaths []string
+			err := chain.BlameBatch(paths, lines, func(path string, res any, itemErr error) error {
+				gotPaths = append(gotPaths, path)
+				switch path {
+				case "/", "/dir":
+					if itemErr == nil {
+						t.Errorf("workers=%d lines=%v path=%s: expected error", workers, lines, path)
+					}
+				case "/absent.txt":
+					if itemErr != nil {
+						t.Errorf("workers=%d lines=%v path=%s: unexpected err %v", workers, lines, path, itemErr)
+					}
+				default:
+					if itemErr != nil {
+						t.Errorf("workers=%d lines=%v path=%s: unexpected err %v", workers, lines, path, itemErr)
+					}
+					if lines {
+						lr := res.(*BlameLinesResult)
+						if lr.LineCount != 2 || lr.Origins["original"] != 1 || lr.Origins["c1"] != 1 {
+							t.Errorf("workers=%d path=%s: unexpected lines result %+v", workers, path, lr)
+						}
+					} else {
+						hr := res.(*BlameResult)
+						if len(hr.Records) != 1 || hr.Records[0].ChangeType != ChangeTypeModified {
+							t.Errorf("workers=%d path=%s: unexpected hunk result %+v", workers, path, hr)
+						}
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("workers=%d lines=%v: BlameBatch err = %v", workers, lines, err)
+			}
+			if !reflect.DeepEqual(gotPaths, paths) {
+				t.Fatalf("workers=%d lines=%v: emitted order %v, want %v", workers, lines, gotPaths, paths)
+			}
+		}
+
+		sentinel := errors.New("stop")
+		seen := 0
+		err := chain.BlameBatch(paths, true, func(path string, res any, itemErr error) error {
+			seen++
+			if seen == 3 {
+				return sentinel
+			}
+			return nil
+		})
+		if !errors.Is(err, sentinel) || seen != 3 {
+			t.Fatalf("workers=%d: emit stop returned (%v, seen=%d), want (sentinel, 3)", workers, err, seen)
+		}
+	}
+
+	if _, err := m.LoadBlameChain("missing"); err == nil {
+		t.Errorf("LoadBlameChain(missing) should fail")
 	}
 }
