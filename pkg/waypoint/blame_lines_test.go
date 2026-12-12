@@ -1,7 +1,6 @@
 package waypoint
 
 import (
-	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -43,11 +42,11 @@ func newBlameTestChain(t *testing.T, layerIDs ...string) (*Manager, string, func
 
 func blameLinesOf(t *testing.T, m *Manager, ckptID, path string) *BlameLinesResult {
 	t.Helper()
-	chain, err := m.loadBlameChain(ckptID)
+	chain, err := m.LoadBlameChain(ckptID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := chain.blameLines(m, path)
+	res, err := chain.BlameLines(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,6 +94,23 @@ func TestBlameLines_TargetIsAnEarlierCheckpoint(t *testing.T) {
 	res := blameLinesOf(t, m, "c1", "/f")
 	if want := map[string]int{"c1": 1}; !reflect.DeepEqual(res.Origins, want) || len(res.Versions) != 1 {
 		t.Errorf("blame at c1 saw a later layer: %+v", res)
+	}
+}
+
+func TestBlameLines_OriginalOnlyFile(t *testing.T) {
+	m, original, _ := newBlameTestChain(t, "c1")
+	writeTestFile(t, filepath.Join(original, "base.txt"), "hello\nworld\n")
+
+	res := blameLinesOf(t, m, "c1", "/base.txt")
+	if !res.Exists || res.FileType != FileTypeRegular || res.LineCount != 2 || len(res.Versions) != 0 {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	wantLines := []BlameLineRun{{CheckpointID: "original", Start: 1, Text: []string{"hello", "world"}}}
+	if !reflect.DeepEqual(res.Lines, wantLines) {
+		t.Errorf("lines = %+v, want %+v", res.Lines, wantLines)
+	}
+	if want := map[string]int{"original": 2}; !reflect.DeepEqual(res.Origins, want) {
+		t.Errorf("origins = %v, want %v", res.Origins, want)
 	}
 }
 
@@ -150,55 +166,42 @@ func TestBlameLines_AbsentPath(t *testing.T) {
 	}
 }
 
-func TestPrintBlameMany(t *testing.T) {
-	m, original, upper := newBlameTestChain(t, "c1")
-	writeTestFile(t, filepath.Join(original, "a"), "1\n")
-	writeTestFile(t, filepath.Join(upper("c1"), "a"), "1\n2\n")
-	writeTestFile(t, filepath.Join(upper("c1"), "b"), "new\n")
+func TestBlame_DirectoryTargetErrors(t *testing.T) {
+	m, original, upper := newBlameTestChain(t, "c1", "c2")
+	writeTestFile(t, filepath.Join(original, "app/sub/a.txt"), "a\n")
+	writeTestFile(t, filepath.Join(original, "wasfile"), "old\n")
+	writeTestFile(t, filepath.Join(upper("c1"), "wasfile/inner"), "in\n")
+	writeTestCharacterDeviceWhiteout(t, filepath.Join(upper("c2"), "app/sub"))
 
-	var out bytes.Buffer
-	if err := m.PrintBlameMany("c1", []string{"/a", "b", "/"}, true, &out); err != nil {
+	chainC1, err := m.LoadBlameChain("c1")
+	if err != nil {
 		t.Fatal(err)
 	}
-	var items []map[string]any
-	if err := json.Unmarshal(out.Bytes(), &items); err != nil {
-		t.Fatalf("output is not a JSON array: %v\n%s", err, out.String())
+	if _, err := chainC1.Blame("/app"); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Errorf("Blame(/app) = %v, want directory error", err)
 	}
-	if len(items) != 3 {
-		t.Fatalf("got %d items, want 3", len(items))
-	}
-	if items[0]["target_path"] != "/a" || items[0]["line_count"] != 2.0 {
-		t.Errorf("first item: %v", items[0])
-	}
-	if items[1]["target_path"] != "/b" || items[1]["origins"].(map[string]any)["c1"] != 1.0 {
-		t.Errorf("second item: %v", items[1])
-	}
-	if items[2]["target_path"] != "/" || items[2]["error"] == nil {
-		t.Errorf("root path should be an error entry: %v", items[2])
+	if _, err := chainC1.BlameLines("/app"); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Errorf("BlameLines(/app) = %v, want directory error", err)
 	}
 
-	out.Reset()
-	if err := m.PrintBlameMany("c1", []string{"/a"}, false, &out); err != nil {
-		t.Fatal(err)
+	wasFileLines, err := chainC1.BlameLines("/wasfile")
+	if err != nil {
+		t.Fatalf("BlameLines(/wasfile) unexpected error: %v", err)
 	}
-	var hunks []BlameResult
-	if err := json.Unmarshal(out.Bytes(), &hunks); err != nil {
-		t.Fatal(err)
-	}
-	if len(hunks) != 1 || len(hunks[0].Records) != 1 || hunks[0].Records[0].ChangeType != ChangeTypeModified {
-		t.Errorf("hunk blame: %+v", hunks)
+	if wasFileLines.Exists || len(wasFileLines.Versions) != 1 || wasFileLines.Versions[0].ChangeType != ChangeTypeDeleted {
+		t.Errorf("replaced-by-directory file = %+v, want deleted and Exists=false", wasFileLines)
 	}
 
-	out.Reset()
-	if err := m.PrintBlameMany("c1", nil, true, &out); err != nil {
+	chainC2, err := m.LoadBlameChain("c2")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if out.String() != "[]\n" {
-		t.Errorf("empty batch printed %q", out.String())
+	deletedDir, err := chainC2.BlameLines("/app/sub")
+	if err != nil {
+		t.Fatalf("BlameLines(/app/sub) after whiteout: %v", err)
 	}
-
-	if err := m.PrintBlameMany("missing", []string{"/a"}, true, &out); err == nil {
-		t.Errorf("unknown checkpoint should fail the call")
+	if deletedDir.Exists {
+		t.Errorf("whiteout-deleted directory reported Exists=true: %+v", deletedDir)
 	}
 }
 
@@ -253,11 +256,11 @@ func TestBlameLines_ChangeTypesMatchPlainBlame(t *testing.T) {
 		t.Errorf("versions = %+v\nwant       %+v", res.Versions, want)
 	}
 
-	chain, err := m.loadBlameChain("c6")
+	chain, err := m.LoadBlameChain("c6")
 	if err != nil {
 		t.Fatal(err)
 	}
-	plain, err := chain.blame(m, "app/main.py")
+	plain, err := chain.Blame("app/main.py")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -296,9 +299,10 @@ func TestBlameLines_FileOverTheSizeLimitIsBinary(t *testing.T) {
 }
 
 // A binary version is recognized from its first bytes, not read whole.
-func TestReadBlameText_BinaryIsNotReadWhole(t *testing.T) {
+func TestBlameLines_BinaryIsNotReadWhole(t *testing.T) {
 	const size = 64 << 20
-	path := filepath.Join(t.TempDir(), "blob")
+	m, _, upper := newBlameTestChain(t, "c1")
+	path := filepath.Join(upper("c1"), "blob")
 	file, err := os.Create(path)
 	if err != nil {
 		t.Fatal(err)
@@ -310,17 +314,20 @@ func TestReadBlameText_BinaryIsNotReadWhole(t *testing.T) {
 	if err := file.Close(); err != nil {
 		t.Fatal(err)
 	}
-	sniff := make([]byte, blameBinarySniffBytes)
 
+	chain, err := m.LoadBlameChain("c1")
+	if err != nil {
+		t.Fatal(err)
+	}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	text, fileType, binary, err := readBlameText(path, sniff)
+	res, err := chain.BlameLines("/blob")
 	runtime.ReadMemStats(&after)
 
-	if err != nil || !binary || fileType != FileTypeRegular || text != "" {
-		t.Fatalf("readBlameText = %d bytes, %q, binary=%v, %v; want a binary regular file without text", len(text), fileType, binary, err)
+	if err != nil || !res.Exists || !res.Binary || res.FileType != FileTypeRegular || res.LineCount != 0 {
+		t.Fatalf("BlameLines(/blob) = %+v, %v; want a binary regular file without lines", res, err)
 	}
 	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > size/8 {
-		t.Errorf("readBlameText allocated %d bytes for a %d-byte binary file", allocated, size)
+		t.Errorf("BlameLines allocated %d bytes for a %d-byte binary file", allocated, size)
 	}
 }

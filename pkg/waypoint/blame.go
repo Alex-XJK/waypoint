@@ -1,10 +1,16 @@
 package waypoint
 
-// TODO add description
+// File-level and line-level blame across a checkpoint's OverlayFS layer chain.
+//
+// LoadBlameChain resolves a checkpoint's base rootfs and ancestor layer chain
+// once. Blame follows one path through each layer with O(1) per-layer component
+// lookup (lookupLayer / advance) and builds unified-diff records concurrently.
+// BlameLines reuses the same layer walk to collect versions and annotates every
+// line of the target version with the checkpoint that introduced it ("original"
+// for lines of the base rootfs).
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +25,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// blameOriginID names the base rootfs as the origin of a line or version.
+const blameOriginID = "original"
+
 type BlameResult struct {
 	TargetPath   string            `json:"target_path"`
 	TargetCkptID string            `json:"target_checkpoint_id"`
@@ -31,6 +40,40 @@ type BlameCkptRecord struct {
 	LineByLine   []string   `json:"line_by_line_diff"`
 	// Binary is set when a version of the file is binary; the record then has no lines.
 	Binary bool `json:"binary,omitempty"`
+}
+
+// BlameVersion is one change of the target path along the chain.
+type BlameVersion struct {
+	CheckpointID string     `json:"checkpoint_id"`
+	ChangeType   ChangeType `json:"change_type"`
+}
+
+// BlameLineRun is a run of consecutive lines of the target version that one checkpoint introduced.
+type BlameLineRun struct {
+	CheckpointID string   `json:"checkpoint_id"`
+	Start        int      `json:"start"` // 1-based number of the run's first line in the target version
+	Text         []string `json:"text"`  // the lines without their "\n" terminators
+}
+
+// BlameLinesResult annotates each line of a path's version at a checkpoint with
+// the checkpoint that introduced it.
+type BlameLinesResult struct {
+	TargetPath   string         `json:"target_path"`
+	TargetCkptID string         `json:"target_checkpoint_id"`
+	Versions     []BlameVersion `json:"versions"`
+	// Exists is false when the path is absent at the target checkpoint.
+	Exists   bool     `json:"exists"`
+	FileType FileType `json:"file_type,omitempty"`
+	// Binary is true when the target version counts as binary (NUL byte in the
+	// first 8000 bytes or size over 512 MiB); it has no lines.
+	Binary bool `json:"binary,omitempty"`
+	// Approximate is true when a version pair exceeded the exact diff's budget
+	// and fell back to go-udiff's bounded diff, which can date unchanged lines
+	// too late.
+	Approximate bool           `json:"approximate,omitempty"`
+	LineCount   int            `json:"line_count"`
+	Origins     map[string]int `json:"origins"`
+	Lines       []BlameLineRun `json:"lines"`
 }
 
 type state struct {
@@ -262,6 +305,22 @@ func modifiedChangeType(event *blameEvent, prevSize, nextSize int64, prevRegular
 	return ChangeTypeModified, nil
 }
 
+// eventChangeType is the change type that blame reports for event.
+func eventChangeType(event *blameEvent, bufs *compareBufs) (ChangeType, error) {
+	if event.change != ChangeTypeModified {
+		return event.change, nil
+	}
+	prevSize, prevRegular, err := regularSize(event.prev.rootViewPath)
+	if err != nil {
+		return "", err
+	}
+	nextSize, nextRegular, err := regularSize(event.next.rootViewPath)
+	if err != nil {
+		return "", err
+	}
+	return modifiedChangeType(event, prevSize, nextSize, prevRegular, nextRegular, bufs)
+}
+
 // buildBlameRecord turns an event into its record, with the change as
 // unified-diff lines. A change to or from a binary version is reported
 // without lines, as git log -p does.
@@ -354,9 +413,12 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 // buildBlameRecords builds the records of events, in order, on up to
 // compareWorkers goroutines.
 func buildBlameRecords(events []*blameEvent) ([]BlameCkptRecord, error) {
+	return buildBlameRecordsWithBudget(events, newDiffBudget())
+}
+
+func buildBlameRecordsWithBudget(events []*blameEvent, budget *diffBudget) ([]BlameCkptRecord, error) {
 	records := make([]BlameCkptRecord, len(events))
 	errs := make([]error, len(events))
-	budget := newDiffBudget()
 	var next atomic.Int64
 	var failed atomic.Bool
 	var wg sync.WaitGroup
@@ -510,22 +572,233 @@ func normalizePath(targetDir string) (string, error) {
 	return "/" + clean, nil
 }
 
-// Entry point for blame
-func (m *Manager) PrintBlame(ckptID, path string) error {
-	chain, err := m.loadBlameChain(ckptID)
-	if err != nil {
-		return err
-	}
-	result, err := chain.blame(m, path)
-	if err != nil {
-		return err
-	}
+// BlameChain is the resolved layer chain of a ready checkpoint, reusable across
+// multiple path lookups and safe for concurrent Blame / BlameLines calls.
+type BlameChain struct {
+	m            *Manager
+	targetCkptID string
+	originalDir  string
+	layerIDs     []string
+	budget       *diffBudget
+}
 
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	if err := enc.Encode(result); err != nil {
-		return fmt.Errorf("encode JSON to stdout: %w", err)
+// LoadBlameChain validates ckptID, reads its metadata once, and returns a
+// BlameChain ready to blame one or many paths.
+func (m *Manager) LoadBlameChain(ckptID string) (*BlameChain, error) {
+	if err := validateCheckpointID(ckptID); err != nil {
+		return nil, fmt.Errorf("invalid checkpoint ID %s: %w", ckptID, err)
 	}
+	metadata, err := m.loadMetadata(ckptID)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read metadata for checkpoint %s: %w", ckptID, err)
+	}
+	if metadata.Status != CheckpointStatusReady {
+		return nil, fmt.Errorf("checkpoint %s is not ready (status: %s)", ckptID, metadata.Status)
+	}
+	return &BlameChain{
+		m:            m,
+		targetCkptID: ckptID,
+		originalDir:  metadata.OriginalDir,
+		layerIDs:     append([]string(nil), metadata.LayerIDs...),
+		budget:       newDiffBudget(),
+	}, nil
+}
 
+// walk follows target (normalized) from the original rootfs through each layer
+// using O(1) per-layer component lookup.
+func (c *BlameChain) walk(target string, onVersion func(state)) ([]*blameEvent, error) {
+	st := &state{ckptID: blameOriginID}
+	if _, err := advanceLayer(st, c.originalDir, blameOriginID, target, false); err != nil {
+		return nil, err
+	}
+	if onVersion != nil && st.visible {
+		onVersion(*st)
+	}
+	var events []*blameEvent
+	for _, id := range c.layerIDs {
+		event, err := advanceLayer(st, c.m.checkpointUpperDir(id), id, target, true)
+		if err != nil {
+			return nil, err
+		}
+		if event != nil {
+			events = append(events, event)
+			if onVersion != nil {
+				onVersion(*st)
+			}
+		}
+	}
+	if len(events) == 0 && st.isDir {
+		return nil, fmt.Errorf("path %s is a directory, blame does not support directory targets", target)
+	}
+	return events, nil
+}
+
+// Blame returns the file-level hunk blame for path at the chain's target checkpoint.
+func (c *BlameChain) Blame(path string) (*BlameResult, error) {
+	target, err := normalizePath(path)
+	if err != nil {
+		return nil, err
+	}
+	events, err := c.walk(target, nil)
+	if err != nil {
+		return nil, err
+	}
+	records, err := buildBlameRecordsWithBudget(events, c.budget)
+	if err != nil {
+		return nil, err
+	}
+	return &BlameResult{
+		TargetPath:   target,
+		TargetCkptID: c.targetCkptID,
+		Records:      records,
+	}, nil
+}
+
+// lineOrigin is a line of the current version and the checkpoint that introduced it.
+type lineOrigin struct {
+	text   string
+	origin string
+}
+
+// readBlameText reads one version of the target without loading binary or
+// oversized files into memory.
+func readBlameText(path string, sniff []byte, budget *diffBudget) (text string, fileType FileType, binary bool, err error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", "", false, fmt.Errorf("lstat file %s: %w", path, err)
+	}
+	fileType = getFileType(info.Mode())
+	if fileType != FileTypeRegular {
+		return "", fileType, false, nil
+	}
+	sf, binary, err := openAndSniff(path, info.Size(), sniff)
+	if err != nil || binary {
+		return "", fileType, binary, err
+	}
+	release := budget.acquire(info.Size())
+	text, err = sf.readString(path, info.Size())
+	release()
+	if err != nil {
+		return "", "", false, err
+	}
+	return text, fileType, false, nil
+}
+
+// BlameLines annotates every line of path's version at the chain's target
+// checkpoint with the checkpoint that introduced it ("original" for lines of
+// the base rootfs).
+func (c *BlameChain) BlameLines(path string) (*BlameLinesResult, error) {
+	target, err := normalizePath(path)
+	if err != nil {
+		return nil, err
+	}
+	res := &BlameLinesResult{
+		TargetPath:   target,
+		TargetCkptID: c.targetCkptID,
+		Versions:     []BlameVersion{},
+		Origins:      map[string]int{},
+		Lines:        []BlameLineRun{},
+	}
+	var (
+		cur     []lineOrigin // lines of the latest text version; nil when the path is absent or not text
+		curText string       // content of that version
+		walkErr error
+		present bool
+	)
+	bufs := newCompareBufs()
+	lineBudget := lineMatchBudget
+	onVersion := func(st state) {
+		if walkErr != nil {
+			return
+		}
+		present = st.visible
+		res.Binary, res.FileType = false, ""
+		if !st.visible {
+			cur = nil
+			return
+		}
+		text, fileType, binary, err := readBlameText(st.rootViewPath, bufs.left, c.budget)
+		if err != nil {
+			walkErr = err
+			return
+		}
+		res.FileType, res.Binary = fileType, binary
+		if fileType != FileTypeRegular || binary {
+			cur = nil
+			return
+		}
+		if cur != nil && text == curText {
+			return // same content: every line keeps its origin
+		}
+		curText = text
+		lines := splitLines(text)
+		next := make([]lineOrigin, len(lines))
+		if cur == nil {
+			for i, line := range lines {
+				next[i] = lineOrigin{text: line, origin: st.ckptID}
+			}
+		} else {
+			prev := make([]string, len(cur))
+			for i := range cur {
+				prev[i] = cur[i].text
+			}
+			match, exact := matchLinesWithBudget(prev, lines, &lineBudget)
+			if !exact {
+				res.Approximate = true
+			}
+			for i, line := range lines {
+				origin := st.ckptID
+				if match[i] >= 0 {
+					origin = cur[match[i]].origin
+				}
+				next[i] = lineOrigin{text: line, origin: origin}
+			}
+		}
+		cur = next
+	}
+	events, err := c.walk(target, onVersion)
+	if err != nil {
+		return nil, err
+	}
+	if walkErr != nil {
+		return nil, walkErr
+	}
+	for _, event := range events {
+		change, err := eventChangeType(event, bufs)
+		if err != nil {
+			return nil, err
+		}
+		res.Versions = append(res.Versions, BlameVersion{CheckpointID: event.next.ckptID, ChangeType: change})
+	}
+	res.Exists = present
+	res.LineCount = len(cur)
+	for i, line := range cur {
+		res.Origins[line.origin]++
+		text := strings.TrimSuffix(line.text, "\n")
+		if n := len(res.Lines); n > 0 && res.Lines[n-1].CheckpointID == line.origin {
+			res.Lines[n-1].Text = append(res.Lines[n-1].Text, text)
+			continue
+		}
+		res.Lines = append(res.Lines, BlameLineRun{CheckpointID: line.origin, Start: i + 1, Text: []string{text}})
+	}
+	return res, nil
+}
+
+// BlameBatch runs Blame or BlameLines across paths and invokes emit in input
+// order. A per-path error is delivered to emit rather than aborting the batch;
+// returning a non-nil error from emit stops the batch and returns that error.
+func (c *BlameChain) BlameBatch(paths []string, lines bool, emit func(path string, result any, err error) error) error {
+	for _, path := range paths {
+		var res any
+		var err error
+		if lines {
+			res, err = c.BlameLines(path)
+		} else {
+			res, err = c.Blame(path)
+		}
+		if err := emit(path, res, err); err != nil {
+			return err
+		}
+	}
 	return nil
 }

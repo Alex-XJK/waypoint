@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,16 +21,31 @@ type blameArgs struct {
 	pathsFrom string // file with one path per line, or "-" for stdin
 }
 
-// parseBlameArgs parses the arguments after the checkpoint ID. Arguments that
-// start with "--" are flags; the others are paths.
+// blameError is the JSON entry of a many-path blame for a path that failed.
+type blameError struct {
+	TargetPath string `json:"target_path"`
+	Error      string `json:"error"`
+}
+
+// parseBlameArgs parses the arguments after the checkpoint ID. Before "--",
+// arguments starting with "--" are flags and the rest are paths; after "--",
+// every remaining argument is treated as a path.
 func parseBlameArgs(rest []string) (blameArgs, error) {
 	var a blameArgs
+	flagsDone := false
 	for i := 0; i < len(rest); i++ {
-		switch arg := rest[i]; {
+		arg := rest[i]
+		if flagsDone {
+			a.paths = append(a.paths, arg)
+			continue
+		}
+		switch {
+		case arg == "--":
+			flagsDone = true
 		case arg == "--lines":
 			a.lines = true
 		case arg == "--paths-from":
-			if i+1 >= len(rest) {
+			if i+1 >= len(rest) || rest[i+1] == "" {
 				return a, errors.New("--paths-from requires a value")
 			}
 			if a.pathsFrom != "" {
@@ -37,6 +53,15 @@ func parseBlameArgs(rest []string) (blameArgs, error) {
 			}
 			a.pathsFrom = rest[i+1]
 			i++
+		case strings.HasPrefix(arg, "--paths-from="):
+			val := strings.TrimPrefix(arg, "--paths-from=")
+			if val == "" {
+				return a, errors.New("--paths-from requires a value")
+			}
+			if a.pathsFrom != "" {
+				return a, errors.New("--paths-from given twice")
+			}
+			a.pathsFrom = val
 		case strings.HasPrefix(arg, "--"):
 			return a, fmt.Errorf("unknown flag: %s", arg)
 		default:
@@ -62,10 +87,69 @@ func readBlamePaths(r io.Reader) ([]string, error) {
 	return paths, scanner.Err()
 }
 
+func writeBlameSingle(chain *waypoint.BlameChain, path string, lines bool, out io.Writer) error {
+	var res any
+	var err error
+	if lines {
+		res, err = chain.BlameLines(path)
+	} else {
+		res, err = chain.Blame(path)
+	}
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(res); err != nil {
+		return fmt.Errorf("encode JSON to stdout: %w", err)
+	}
+	return nil
+}
+
+// writeBlameMany streams a JSON array with one entry per path in input order.
+// A path that fails gets a blameError entry instead of failing the whole batch.
+func writeBlameMany(chain *waypoint.BlameChain, paths []string, lines bool, out io.Writer) error {
+	if _, err := io.WriteString(out, "["); err != nil {
+		return err
+	}
+	wrote := 0
+	err := chain.BlameBatch(paths, lines, func(path string, res any, err error) error {
+		item := res
+		if err != nil {
+			item = blameError{TargetPath: path, Error: err.Error()}
+		}
+		data, err := json.MarshalIndent(item, "  ", "  ")
+		if err != nil {
+			return fmt.Errorf("encode blame of %s: %w", path, err)
+		}
+		sep := ",\n  "
+		if wrote == 0 {
+			sep = "\n  "
+		}
+		if _, err := io.WriteString(out, sep); err != nil {
+			return err
+		}
+		if _, err := out.Write(data); err != nil {
+			return err
+		}
+		wrote++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	tail := "]\n"
+	if wrote > 0 {
+		tail = "\n]\n"
+	}
+	_, err = io.WriteString(out, tail)
+	return err
+}
+
 // runBlame prints one JSON object for a single path given as an argument (the
 // original output), and a JSON array, one entry per path in order, otherwise.
 func runBlame(sessionID, ckptID string, a blameArgs) error {
-	paths := a.paths
+	paths := append([]string(nil), a.paths...)
 	if a.pathsFrom != "" {
 		in := os.Stdin
 		if a.pathsFrom != "-" {
@@ -86,14 +170,15 @@ func runBlame(sessionID, ckptID string, a blameArgs) error {
 	if err != nil {
 		return fmt.Errorf("loading session: %w", err)
 	}
+	chain, err := manager.LoadBlameChain(ckptID)
+	if err != nil {
+		return err
+	}
 	if len(a.paths) == 1 && a.pathsFrom == "" {
-		if a.lines {
-			return manager.PrintBlameLines(ckptID, paths[0])
-		}
-		return manager.PrintBlame(ckptID, paths[0])
+		return writeBlameSingle(chain, paths[0], a.lines, os.Stdout)
 	}
 	out := bufio.NewWriter(os.Stdout)
-	if err := manager.PrintBlameMany(ckptID, paths, a.lines, out); err != nil {
+	if err := writeBlameMany(chain, paths, a.lines, out); err != nil {
 		return err
 	}
 	return out.Flush()
