@@ -87,7 +87,7 @@ func (m *Manager) loadBlameChain(ckptID string) (*blameChain, error) {
 // using O(1) per-layer component lookup (advance).
 func (c *blameChain) walk(m *Manager, target string, onVersion func(state)) ([]*blameEvent, error) {
 	st := &state{visible: false, rootViewPath: "", ckptID: blameOriginID}
-	if _, err := advance(st, c.originalDir, blameOriginID, target); err != nil {
+	if _, err := advanceLayer(st, c.originalDir, blameOriginID, target, false); err != nil {
 		return nil, err
 	}
 	if onVersion != nil && st.visible {
@@ -95,7 +95,7 @@ func (c *blameChain) walk(m *Manager, target string, onVersion func(state)) ([]*
 	}
 	var events []*blameEvent
 	for _, id := range c.layerIDs {
-		event, err := advance(st, m.checkpointUpperDir(id), id, target)
+		event, err := advanceLayer(st, m.checkpointUpperDir(id), id, target, true)
 		if err != nil {
 			return nil, err
 		}
@@ -105,6 +105,9 @@ func (c *blameChain) walk(m *Manager, target string, onVersion func(state)) ([]*
 				onVersion(*st)
 			}
 		}
+	}
+	if len(events) == 0 && st.isDir {
+		return nil, fmt.Errorf("path %s is a directory, blame does not support directory targets", target)
 	}
 	return events, nil
 }
@@ -232,15 +235,15 @@ func eventChangeType(event *blameEvent, bufs *compareBufs) (ChangeType, error) {
 	if event.change != ChangeTypeModified {
 		return event.change, nil
 	}
-	_, prevRegular, err := regularSize(event.prev.rootViewPath)
+	prevSize, prevRegular, err := regularSize(event.prev.rootViewPath)
 	if err != nil {
 		return "", err
 	}
-	_, nextRegular, err := regularSize(event.next.rootViewPath)
+	nextSize, nextRegular, err := regularSize(event.next.rootViewPath)
 	if err != nil {
 		return "", err
 	}
-	return modifiedChangeType(event, prevRegular, nextRegular, bufs)
+	return modifiedChangeType(event, prevSize, nextSize, prevRegular, nextRegular, bufs)
 }
 
 // readBlameText reads one version of the target. Non-regular files and binary

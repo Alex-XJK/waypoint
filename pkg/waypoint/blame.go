@@ -35,16 +35,23 @@ type BlameCkptRecord struct {
 
 type state struct {
 	visible      bool
+	isDir        bool
 	rootViewPath string
 	ckptID       string
+}
+
+func isMissingOrUnsupportedXattr(err error) bool {
+	return errors.Is(err, unix.ENODATA) ||
+		errors.Is(err, unix.EOPNOTSUPP) ||
+		errors.Is(err, unix.ENOTSUP)
 }
 
 func isOpaque(dir string) (bool, error) {
 	value := make([]byte, 10)
 	n, err := unix.Getxattr(dir, "trusted.overlay.opaque", value)
 	if err != nil {
-		if errors.Is(err, unix.ENODATA) {
-			return false, nil // Xattr doesn't exist; not opaque.
+		if isMissingOrUnsupportedXattr(err) {
+			return false, nil // Xattr doesn't exist or unsupported; not opaque.
 		}
 		return false, fmt.Errorf("get opaque xattr for %s: %w", dir, err)
 	}
@@ -67,7 +74,7 @@ func isWhiteoutInfo(path string, info os.FileInfo) (bool, error) {
 	if info.Mode().IsRegular() && info.Size() == 0 {
 		_, err := unix.Getxattr(path, "trusted.overlay.whiteout", nil)
 		if err != nil {
-			if errors.Is(err, unix.ENODATA) {
+			if isMissingOrUnsupportedXattr(err) {
 				return false, nil
 			}
 			return false, err
@@ -132,11 +139,71 @@ func isBinaryFile(path string, size int64, buf []byte) (bool, error) {
 		return false, fmt.Errorf("read file %s: %w", path, err)
 	}
 	defer file.Close()
-	n, err := io.ReadFull(file, buf[:blameBinarySniffBytes])
+	sniffLen := min(len(buf), blameBinarySniffBytes)
+	n, err := io.ReadFull(file, buf[:sniffLen])
 	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
 		return false, fmt.Errorf("read file %s: %w", path, err)
 	}
 	return bytes.IndexByte(buf[:n], 0) >= 0, nil
+}
+
+// sniffedFile holds an open regular file whose first blameBinarySniffBytes
+// bytes have already been checked for NUL. If eof is true, the entire file is
+// in prefix and file is nil (already closed).
+type sniffedFile struct {
+	file   *os.File
+	prefix []byte
+	eof    bool
+}
+
+func (s *sniffedFile) close() {
+	if s.file != nil {
+		_ = s.file.Close()
+		s.file = nil
+	}
+}
+
+func (s *sniffedFile) readString(path string, size int64) (string, error) {
+	defer s.close()
+	if s.eof {
+		return string(s.prefix), nil
+	}
+	var content strings.Builder
+	grow := max(int(size), len(s.prefix))
+	content.Grow(grow)
+	content.Write(s.prefix)
+	if _, err := io.Copy(&content, s.file); err != nil {
+		return "", fmt.Errorf("read file %s: %w", path, err)
+	}
+	return content.String(), nil
+}
+
+// openAndSniff opens a regular file once, sniffs its first blameBinarySniffBytes
+// bytes for NUL, and either marks it binary (closing the file) or returns the
+// sniffed handle ready to finish reading without a second open.
+func openAndSniff(path string, size int64, buf []byte) (sniffedFile, bool, error) {
+	if size > blameBigFileBytes {
+		return sniffedFile{}, true, nil
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return sniffedFile{}, false, fmt.Errorf("read file %s: %w", path, err)
+	}
+	sniffLen := min(len(buf), blameBinarySniffBytes)
+	n, err := io.ReadFull(file, buf[:sniffLen])
+	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+		_ = file.Close()
+		return sniffedFile{}, false, fmt.Errorf("read file %s: %w", path, err)
+	}
+	if bytes.IndexByte(buf[:n], 0) >= 0 {
+		_ = file.Close()
+		return sniffedFile{}, true, nil
+	}
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		_ = file.Close()
+		return sniffedFile{prefix: buf[:n], eof: true}, false, nil
+	}
+	return sniffedFile{file: file, prefix: buf[:n]}, false, nil
 }
 
 // regularSize returns the size of path and whether it is a regular file.
@@ -181,8 +248,8 @@ func readFileString(path string, size int64) (string, error) {
 // modifiedChangeType is the change type of an event that replaces one version
 // of the target with another. A layer that holds a regular file with
 // unchanged content changed only its metadata.
-func modifiedChangeType(event *blameEvent, prevRegular, nextRegular bool, bufs *compareBufs) (ChangeType, error) {
-	if !prevRegular || !nextRegular {
+func modifiedChangeType(event *blameEvent, prevSize, nextSize int64, prevRegular, nextRegular bool, bufs *compareBufs) (ChangeType, error) {
+	if !prevRegular || !nextRegular || prevSize != nextSize {
 		return ChangeTypeModified, nil
 	}
 	differ, err := pathsDiffer(event.prev.rootViewPath, event.next.rootViewPath, bufs)
@@ -227,7 +294,7 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 			return record, nil
 		}
 	default:
-		if record.ChangeType, err = modifiedChangeType(event, prevRegular, nextRegular, bufs); err != nil {
+		if record.ChangeType, err = modifiedChangeType(event, prevSize, nextSize, prevRegular, nextRegular, bufs); err != nil {
 			return fail(err)
 		}
 		if !prevRegular || !nextRegular || record.ChangeType == ChangeTypeMetadata {
@@ -235,18 +302,15 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 		}
 	}
 
-	for _, version := range []struct {
-		path    string
-		size    int64
-		regular bool
-	}{
-		{event.prev.rootViewPath, prevSize, prevRegular},
-		{event.next.rootViewPath, nextSize, nextRegular},
-	} {
-		if !version.regular {
-			continue
-		}
-		binary, err := isBinaryFile(version.path, version.size, bufs.left)
+	if (prevRegular && prevSize > blameBigFileBytes) || (nextRegular && nextSize > blameBigFileBytes) {
+		record.Binary = true
+		return record, nil
+	}
+
+	var prevSniff, nextSniff sniffedFile
+	if prevRegular {
+		var binary bool
+		prevSniff, binary, err = openAndSniff(event.prev.rootViewPath, prevSize, bufs.left)
 		if err != nil {
 			return fail(err)
 		}
@@ -254,17 +318,30 @@ func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) 
 			record.Binary = true
 			return record, nil
 		}
+		defer prevSniff.close()
+	}
+	if nextRegular {
+		var binary bool
+		nextSniff, binary, err = openAndSniff(event.next.rootViewPath, nextSize, bufs.right)
+		if err != nil {
+			return fail(err)
+		}
+		if binary {
+			record.Binary = true
+			return record, nil
+		}
+		defer nextSniff.close()
 	}
 
 	defer budget.acquire(prevSize + nextSize)()
 	var prevText, nextText string
 	if prevRegular {
-		if prevText, err = readFileString(event.prev.rootViewPath, prevSize); err != nil {
+		if prevText, err = prevSniff.readString(event.prev.rootViewPath, prevSize); err != nil {
 			return fail(err)
 		}
 	}
 	if nextRegular {
-		if nextText, err = readFileString(event.next.rootViewPath, nextSize); err != nil {
+		if nextText, err = nextSniff.readString(event.next.rootViewPath, nextSize); err != nil {
 			return fail(err)
 		}
 	}
@@ -313,15 +390,20 @@ type layerEntry int
 
 const (
 	layerUntouched layerEntry = iota // nothing at the target path
-	layerHidden                      // a whiteout, an opaque directory or a non-directory on the path, or a directory at it
+	layerHidden                      // a whiteout, an opaque directory, or a non-directory on an ancestor
+	layerDir                         // a directory at the target path
 	layerPresent                     // a file, symlink or other non-directory at the target path
 )
 
-// lookupLayer reports what the layer rooted at layerRoot holds at targetPath,
-// and the entry's host path for layerPresent. It walks the path one component
-// at a time and stops at the first that is not a directory, so it follows no
-// symlink.
+// lookupLayer reports what the OverlayFS layer rooted at layerRoot holds at
+// targetPath, and the entry's host path for layerPresent. It walks the path one
+// component at a time and stops at the first that is not a directory, so it
+// follows no symlink.
 func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
+	return lookupLayerWithOverlay(layerRoot, targetPath, true)
+}
+
+func lookupLayerWithOverlay(layerRoot, targetPath string, overlay bool) (layerEntry, string, error) {
 	components := strings.Split(strings.TrimPrefix(targetPath, "/"), "/")
 	path := layerRoot
 	var ancestors []string // the layer's directories above the target, outermost first
@@ -329,6 +411,9 @@ func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
 		path = filepath.Join(path, name)
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
+			if !overlay {
+				return layerUntouched, "", nil
+			}
 			// An opaque directory above the missing entry hides the lower layers.
 			for j := len(ancestors) - 1; j >= 0; j-- {
 				opaque, err := isOpaque(ancestors[j])
@@ -348,7 +433,7 @@ func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
 		last := i == len(components)-1
 		if info.IsDir() {
 			if last {
-				return layerHidden, "", nil
+				return layerDir, "", nil
 			}
 			ancestors = append(ancestors, path)
 			continue
@@ -356,12 +441,14 @@ func lookupLayer(layerRoot, targetPath string) (layerEntry, string, error) {
 		if !last {
 			return layerHidden, "", nil
 		}
-		whiteout, err := isWhiteoutInfo(path, info)
-		if err != nil {
-			return layerUntouched, "", fmt.Errorf("check whiteout %s: %w", path, err)
-		}
-		if whiteout {
-			return layerHidden, "", nil
+		if overlay {
+			whiteout, err := isWhiteoutInfo(path, info)
+			if err != nil {
+				return layerUntouched, "", fmt.Errorf("check whiteout %s: %w", path, err)
+			}
+			if whiteout {
+				return layerHidden, "", nil
+			}
 		}
 		return layerPresent, path, nil
 	}
@@ -374,10 +461,14 @@ type blameEvent struct {
 	change     ChangeType
 }
 
-// advance applies the layer rooted at layerRoot to st, the target's state
-// below that layer, and returns the change the layer makes, or nil.
+// advance applies the OverlayFS layer rooted at layerRoot to st, the target's
+// state below that layer, and returns the change the layer makes, or nil.
 func advance(st *state, layerRoot, ckptID, targetPath string) (*blameEvent, error) {
-	entry, hostPath, err := lookupLayer(layerRoot, targetPath)
+	return advanceLayer(st, layerRoot, ckptID, targetPath, true)
+}
+
+func advanceLayer(st *state, layerRoot, ckptID, targetPath string, overlay bool) (*blameEvent, error) {
+	entry, hostPath, err := lookupLayerWithOverlay(layerRoot, targetPath, overlay)
 	if err != nil {
 		return nil, err
 	}
@@ -388,8 +479,14 @@ func advance(st *state, layerRoot, ckptID, targetPath string) (*blameEvent, erro
 		next, change = state{visible: true, rootViewPath: hostPath, ckptID: ckptID}, ChangeTypeModified
 	case entry == layerPresent:
 		next, change = state{visible: true, rootViewPath: hostPath, ckptID: ckptID}, ChangeTypeAdded
-	case entry == layerHidden && st.visible:
-		next, change = state{ckptID: ckptID}, ChangeTypeDeleted
+	case (entry == layerHidden || entry == layerDir) && st.visible:
+		next, change = state{isDir: entry == layerDir, ckptID: ckptID}, ChangeTypeDeleted
+	case entry == layerDir:
+		st.isDir = true
+		return nil, nil
+	case entry == layerHidden:
+		st.isDir = false
+		return nil, nil
 	default:
 		return nil, nil
 	}
