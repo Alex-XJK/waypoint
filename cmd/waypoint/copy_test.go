@@ -72,18 +72,26 @@ func TestParseCopyEndpoint(t *testing.T) {
 
 func TestRunCopyRejectsInvalidEndpointCombinations(t *testing.T) {
 	tests := []struct {
-		name string
-		args []string
+		name        string
+		source      copyEndpoint
+		destination copyEndpoint
 	}{
-		{name: "wrong argument count", args: []string{"session", "source"}},
-		{name: "two host paths", args: []string{"session", "source", "destination"}},
-		{name: "two fork paths", args: []string{"session", "a:/source", "b:/destination"}},
+		{
+			name:        "two host paths",
+			source:      copyEndpoint{hostPath: "source"},
+			destination: copyEndpoint{hostPath: "destination"},
+		},
+		{
+			name:        "two fork paths",
+			source:      copyEndpoint{forkID: "a", guestPath: "/source"},
+			destination: copyEndpoint{forkID: "b", guestPath: "/destination"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if err := runCopy(tt.args); err == nil {
-				t.Fatalf("runCopy(%q) succeeded, want error", tt.args)
+			if err := runCopy("session", tt.source, tt.destination); err == nil {
+				t.Fatalf("runCopy(%+v, %+v) succeeded, want error", tt.source, tt.destination)
 			}
 		})
 	}

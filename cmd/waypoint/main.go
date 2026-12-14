@@ -110,24 +110,31 @@ func forkCheckpointsConcurrently(count int, create func(int) (*waypoint.Fork, er
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Println("Usage: waypoint <command> [args...]")
-		fmt.Println("Commands:")
+		fmt.Println()
+		fmt.Println("Session commands:")
 		fmt.Println("  init <work-directory> [--quiet] [--shell]    - Initialize environment")
 		fmt.Println("  build <dockerfile-directory> [--quiet]       - Build environment from Dockerfile")
-		fmt.Println("  checkpoint <session> <checkpoint-id>         - Snapshot main fork")
-		fmt.Println("  fork <session> <checkpoint-id> [--id ID] [--n K] - Materialize live fork(s)")
-		fmt.Println("  exec <session> <fork-id> -- '<command>'      - Run one bash command line in a fork")
-		fmt.Println("  cp <session> <source> <destination>          - Copy host path <-> fork-id:/path")
-		fmt.Println("  diff <session> <checkpoint-id> <checkpoint-id> [--dir D] - Show diff between two checkpoints (--dir: restrict to directory D)")
-		fmt.Println("  blame <session> <checkpoint-id> <path>... [--paths-from FILE|-] - Show the checkpoint that introduced each line of paths at a checkpoint")
-		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
-		fmt.Println("  create <session> <checkpoint-id>             - Legacy alias for checkpoint")
-		fmt.Println("  fork-exec <session> <fork-id> <command>      - Legacy alias for exec")
-		fmt.Println("  destroy <session> <fork-id>                  - Destroy a live fork")
-		fmt.Println("  list <session> [--json]                      - List checkpoints and forks")
 		fmt.Println("  suspend <session>                            - End all live forks; keep checkpoints on disk")
 		fmt.Println("  cleanup <session> [--force]                  - Clean up session")
+		fmt.Println()
+		fmt.Println("Checkpoint and fork commands:")
+		fmt.Println("  checkpoint <session> <checkpoint-id>         - Snapshot main fork")
+		fmt.Println("  fork <session> <checkpoint-id> [--id ID] [--n K] - Materialize live fork(s)")
+		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
+		fmt.Println("  destroy <session> <fork-id>                  - Destroy a live fork")
+		fmt.Println()
+		fmt.Println("Fork access commands:")
+		fmt.Println("  exec <session> <fork-id> -- '<command>'      - Run one bash command line in a fork")
+		fmt.Println("  cp <session> <source> <destination>          - Copy host path <-> fork-id:/path")
+		fmt.Println()
+		fmt.Println("Status commands:")
+		fmt.Println("  list <session> [--json]                      - List checkpoints and forks")
 		fmt.Println("  info [session [checkpoint-id]]               - Show system, session, or checkpoint info")
 		fmt.Println("  version                                      - Show version")
+		fmt.Println()
+		fmt.Println("Analysis commands:")
+		fmt.Println("  diff <session> <checkpoint-id> <checkpoint-id> [--dir D] - Show diff between two checkpoints (--dir: restrict to directory D)")
+		fmt.Println("  blame <session> <checkpoint-id> <path>... [--paths-from FILE|-] - Show the checkpoint that introduced each line of paths at a checkpoint")
 		fmt.Println()
 		fmt.Printf("Version: %s, DAPLab\n", Version)
 		os.Exit(1)
@@ -255,9 +262,9 @@ func main() {
 			fmt.Printf("\nSave the session ID for future operations!\n")
 		}
 
-	case "checkpoint", "create":
+	case "checkpoint":
 		if len(os.Args) != 4 {
-			fmt.Printf("Usage: %s <session> <checkpoint-id>\n", os.Args[1])
+			fmt.Println("Usage: checkpoint <session> <checkpoint-id>")
 			os.Exit(1)
 		}
 		sessionID := os.Args[2]
@@ -348,19 +355,6 @@ func main() {
 		if failed {
 			os.Exit(1)
 		}
-
-	case "fork-exec":
-		// Legacy alias: same contract as exec, minus the `--`.
-		if len(os.Args) < 4 {
-			fmt.Println("Usage: fork-exec <session> <fork-id> '<bash command line>'")
-			os.Exit(1)
-		}
-		command, err := parseExecCommand(os.Args[4:])
-		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			os.Exit(1)
-		}
-		runExec(os.Args[2], os.Args[3], command)
 
 	case "destroy":
 		if len(os.Args) != 4 {
@@ -563,7 +557,24 @@ func main() {
 		}
 
 	case "cp":
-		if err := runCopy(os.Args[2:]); err != nil {
+		if len(os.Args) != 5 {
+			fmt.Println("Usage: cp <session> <host-path> <fork-id>:/<path>")
+			fmt.Println("       cp <session> <fork-id>:/<path> <host-path>")
+			os.Exit(1)
+		}
+		sessionID := os.Args[2]
+		source, err := parseCopyEndpoint(os.Args[3])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error copying: %v\n", err)
+			os.Exit(1)
+		}
+		destination, err := parseCopyEndpoint(os.Args[4])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error copying: %v\n", err)
+			os.Exit(1)
+		}
+
+		if err := runCopy(sessionID, source, destination); err != nil {
 			fmt.Fprintf(os.Stderr, "Error copying: %v\n", err)
 			os.Exit(1)
 		}
