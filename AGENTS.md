@@ -262,7 +262,8 @@ Choose validation for the affected behavior:
 
 The `CI` workflow (`.github/workflows/ci.yml`) runs on pull requests, pushes to
 `main`, release tags, and manual runs. Its unit job checks `gofmt`, runs `go vet`,
-builds for amd64 and arm64, and runs the Bash completion tests and `go test ./...`.
+builds for amd64 and arm64, and runs the Bash completion tests and
+`go test -race ./...`.
 Its runtime job installs the host dependencies with `./setup deps-ubuntu` and runs
 `scripts/test-all.sh` as root. That CRIU is the distribution package, so CI covers
 full dumps only: `incremental_dumps` and `scripts/test-ns-last-pid.sh` need our CRIU
