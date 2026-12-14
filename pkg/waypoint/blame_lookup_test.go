@@ -1,10 +1,8 @@
 package waypoint
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,19 +10,19 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// checkDir applies one layer to prevState and builds the record at once: the
-// call shape the TestCheckDir_* tests use.
-func checkDir(rootViewDir, _, targetPath string, prevState *state, blamed *[]BlameCkptRecord, ckptID string) (bool, error) {
+// checkDir applies one layer to prevState and records the change it makes:
+// the call shape the TestCheckDir_* tests use.
+func checkDir(rootViewDir, _, targetPath string, prevState *state, blamed *[]BlameVersion, ckptID string) (bool, error) {
 	event, err := advance(prevState, rootViewDir, ckptID, targetPath)
 	if err != nil || event == nil {
 		return false, err
 	}
 	if blamed != nil {
-		record, err := buildBlameRecord(event, newCompareBufs(), newDiffBudget())
+		change, err := eventChangeType(event, newCompareBufs())
 		if err != nil {
 			return false, err
 		}
-		*blamed = append(*blamed, record)
+		*blamed = append(*blamed, BlameVersion{CheckpointID: ckptID, ChangeType: change})
 	}
 	return true, nil
 }
@@ -147,98 +145,24 @@ func writeTestXattrWhiteout(t *testing.T, path string) {
 	}
 }
 
-// eventsOfVersions writes the given contents as successive versions of one
-// file and returns the events of a blame over them.
-func eventsOfVersions(t *testing.T, contents []string) []*blameEvent {
-	t.Helper()
-	base := t.TempDir()
-	st := &state{ckptID: "original"}
-	var events []*blameEvent
-	for i, content := range contents {
-		layer := filepath.Join(base, fmt.Sprintf("layer%d", i))
-		writeTestFile(t, filepath.Join(layer, "app/file.txt"), content)
-		event, err := advance(st, layer, fmt.Sprintf("c%d", i), "/app/file.txt")
-		if err != nil || event == nil {
-			t.Fatalf("advance over layer %d: event %v, error %v", i, event, err)
-		}
-		events = append(events, event)
-	}
-	return events
-}
-
-func TestBuildBlameRecordsKeepsLayerOrder(t *testing.T) {
-	var contents []string
-	for i := 0; i < 40; i++ {
-		content := strings.Repeat(fmt.Sprintf("line of version %d\n", i/2), 1+(i/2)%7)
-		contents = append(contents, content) // every other version repeats the one before
-	}
-	events := eventsOfVersions(t, contents)
-
-	var want []BlameCkptRecord
-	for _, event := range events {
-		record, err := buildBlameRecord(event, newCompareBufs(), newDiffBudget())
-		if err != nil {
-			t.Fatal(err)
-		}
-		want = append(want, record)
-	}
-	metadata := 0
-	for _, record := range want {
-		if record.ChangeType == ChangeTypeMetadata {
-			metadata++
-		}
-	}
-	if want[0].ChangeType != ChangeTypeAdded || metadata == 0 || metadata == len(want)-1 {
-		t.Fatalf("test versions give %d metadata records of %d, want a mix after an added one", metadata, len(want))
-	}
-
-	saved := compareWorkers
-	defer func() { compareWorkers = saved }()
-	for _, workers := range []int{1, 3, 16} {
-		compareWorkers = workers
-		got, err := buildBlameRecords(events)
-		if err != nil {
-			t.Fatalf("%d workers: %v", workers, err)
-		}
-		if !reflect.DeepEqual(got, want) {
-			t.Fatalf("%d workers: records differ from the ones built one by one", workers)
-		}
-	}
-}
-
-func TestBuildBlameRecordsWithoutEventsIsEmpty(t *testing.T) {
-	records, err := buildBlameRecords(nil)
-	if err != nil || records == nil || len(records) != 0 {
-		t.Fatalf("buildBlameRecords(nil) = %v, %v, want an empty non-nil list", records, err)
-	}
-}
-
-func TestBuildBlameRecordsReturnsAnError(t *testing.T) {
-	events := eventsOfVersions(t, []string{"a\n", "b\n", "c\n", "d\n", "e\n", "f\n"})
-	if err := os.Remove(events[3].next.rootViewPath); err != nil {
-		t.Fatal(err)
-	}
-	saved := compareWorkers
-	defer func() { compareWorkers = saved }()
-	for _, workers := range []int{1, 4} {
-		compareWorkers = workers
-		if _, err := buildBlameRecords(events); err == nil || !strings.Contains(err.Error(), "c3") {
-			t.Fatalf("%d workers: error = %v, want one that names checkpoint c3", workers, err)
-		}
-	}
-}
-
-func TestReadFileStringMatchesTheFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "f")
-	content := strings.Repeat("0123456789\n", 20000)
-	writeTestFile(t, path, content)
-	for _, size := range []int64{0, 10, int64(len(content))} { // the size is only a hint
-		got, err := readFileString(path, size)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got != content {
-			t.Fatalf("readFileString with size hint %d returned %d bytes, want %d", size, len(got), len(content))
+// A file is read whole after its first bytes were looked at, whatever size
+// the caller expected.
+func TestSniffedFileReadsTheWholeFile(t *testing.T) {
+	for _, content := range []string{"", "short\n", strings.Repeat("0123456789\n", 20000)} {
+		path := filepath.Join(t.TempDir(), "f")
+		writeTestFile(t, path, content)
+		for _, size := range []int64{0, 10, int64(len(content))} { // the size is only a hint
+			file, binary, err := openAndSniff(path, size, newCompareBufs().left)
+			if err != nil || binary {
+				t.Fatalf("openAndSniff: binary=%v, error %v", binary, err)
+			}
+			got, err := file.readString(path, size)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != content {
+				t.Fatalf("read %d bytes with size hint %d, want %d", len(got), size, len(content))
+			}
 		}
 	}
 }

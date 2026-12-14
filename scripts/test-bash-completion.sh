@@ -220,8 +220,8 @@ exactly c-alpha c.beta
 complete_words waypoint blame demo-session c-alpha /app/
 empty # paths inside a checkpoint are not completed
 complete_words waypoint blame demo-session c-alpha /app/a.py --
-exactly --lines --paths-from
-complete_words waypoint blame demo-session c-alpha /app/a.py --lines --p
+exactly --paths-from
+complete_words waypoint blame demo-session c-alpha /app/a.py /app/b.py --p
 exactly --paths-from
 for command in exec fork-exec snapshot; do
     complete_words waypoint "$command" demo-session worker

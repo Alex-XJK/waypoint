@@ -115,31 +115,38 @@ CASES=(
   "diff: $FILES files added|diff touched copied"
   "diff: $FILES files removed|diff copied removed"
   "diff: large files changed over $CKPTS checkpoints|diff c0 $LAST"
+)
+BLAME_CASES=(
   "blame: small file|blame $LAST /w/small.txt"
   "blame: file beside $FILES others|blame removed /w/many/f1"
   "blame: large file touched in every checkpoint|blame $LAST /w/touched.txt"
   "blame: large file, one line appended each time|blame $LAST /w/appended.txt"
   "blame: large binary file|blame $LAST /w/data.bin"
 )
-# A baseline from before `blame --lines` is compared on the cases above only.
-if [ -z "$BASELINE_BIN" ] || { "$BASELINE_BIN" blame 2>&1 || true; } | grep -q -e --lines; then
-  CASES+=(
-    "blame --lines: small file|blame $LAST /w/small.txt --lines"
-    "blame --lines: large file touched in every checkpoint|blame $LAST /w/touched.txt --lines"
-    "blame --lines: large file, one line appended each time|blame $LAST /w/appended.txt --lines"
-    "blame --lines: large binary file|blame $LAST /w/data.bin --lines"
-  )
+# A baseline whose blame has a --lines flag gives the same result only with
+# it. One from before line-level blame has nothing to compare with.
+BASELINE_BLAME_FLAG=""
+if [ -n "$BASELINE_BIN" ]; then
+  case "$("$BASELINE_BIN" blame 2>&1 || true)" in
+    *--lines*) BASELINE_BLAME_FLAG=--lines ;;
+    *--paths-from*) ;;
+    *) BLAME_CASES=(); echo "the baseline has no line-level blame: blame is not timed" ;;
+  esac
 fi
+CASES+=(${BLAME_CASES[@]+"${BLAME_CASES[@]}"})
 BUILDS=("$W")
 [ -z "$BASELINE_BIN" ] || BUILDS=("$BASELINE_BIN" "$W")
 
 # run_case <binary> <key> <diff|blame> <args...>: runs it once and appends its
 # wall-clock ms to $WORK/t.<key>.
 run_case() {
-  local bin="$1" key="$2" t0; shift 2
+  local bin="$1" key="$2" t0 extra=(); shift 2
   [ "$1" != diff ] || rm -rf "$WORK/s/$SESSION/diffs"
+  if [ "$1" = blame ] && [ "$bin" = "$BASELINE_BIN" ] && [ -n "$BASELINE_BLAME_FLAG" ]; then
+    extra=("$BASELINE_BLAME_FLAG")
+  fi
   t0=$EPOCHREALTIME
-  "$bin" "$1" "$SESSION" "${@:2}" >/dev/null 2>"$WORK/err" ||
+  "$bin" "$1" "$SESSION" "${@:2}" ${extra[@]+"${extra[@]}"} >/dev/null 2>"$WORK/err" ||
     { echo "$bin $* failed: $(cat "$WORK/err")" >&2; exit 1; }
   awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f\n", (b - a) * 1000 }' >>"$WORK/t.$key"
 }

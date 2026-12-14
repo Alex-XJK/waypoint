@@ -115,7 +115,7 @@ waypoint cp <session> <host-path> <fork-id>:/<path>
 waypoint cp <session> <fork-id>:/<path> <host-path>
 waypoint snapshot <session> <fork-id> <checkpoint-id> [--park]
 waypoint diff <session> <checkpoint-id> <checkpoint-id> [--dir D]
-waypoint blame <session> <checkpoint-id> <path>... [--lines] [--paths-from FILE|-]
+waypoint blame <session> <checkpoint-id> <path>... [--paths-from FILE|-]
 waypoint destroy <session> <fork-id>
 waypoint list
 waypoint list <session> [--json]
@@ -236,10 +236,9 @@ Choose validation for the affected behavior:
   FORKS=2 PATTERNS=random` is a quick check.
 - For changes to `diff`, also run `sudo ./scripts/test-diff.sh` (records between
   two checkpoints, argument errors, and refusal of checkpoints that are not ready).
-- For changes to `blame`, also run `sudo ./scripts/test-blame.sh` (plain and
-  `--lines` results for each kind of change on main's chain and on a fork's, several
-  paths, binary and large files with the peak memory of `--lines`, and argument
-  errors).
+- For changes to `blame`, also run `sudo ./scripts/test-blame.sh` (results for
+  each kind of change on main's chain and on a fork's, several paths, binary and
+  large files with the peak memory, and argument errors).
 - `sudo ./scripts/test-search-workflow.sh` adds an offline Dockerfile build, file
   transfer, concurrent branching, recursive snapshots/backtracking, export, and
   cleanup workload. Its header documents prerequisites and scaling options.
@@ -322,22 +321,30 @@ next one.
   - The README (the `full_dump_ratio` paragraphs and the sessions-dir tree) and
     `docs/architecture.md` (the `chain.go` entry and the file list) still describe
     the v0.8.0 rule.
-- **Line-level blame (`blame_lines.go`, `linematch.go`).** `blame` takes several
-  paths, as arguments or from `--paths-from FILE|-`, and `--lines`.
-  - **Output:** one path given as an argument prints one JSON object, as before.
-    Several paths, or any use of `--paths-from`, print a JSON array with one entry
-    per path in order; a path that fails gets an entry with `target_path` and
-    `error` and the command still exits 0.
-  - **`--lines`:** the result has the path's version at the checkpoint as runs of
-    lines, each with the checkpoint that introduced it (`original` for the rootfs),
-    `origins` with the line count per checkpoint, and `versions` with the change
-    types plain blame reports. Lines are matched between consecutive versions by an
-    exact longest common subsequence that keeps non-blank lines first; past a work
-    budget the match comes from the bounded diff and the result has
-    `approximate: true`.
+- **Blame (`blame.go`, `linematch.go`).** `blame` is line-level and takes several
+  paths, as arguments or from `--paths-from FILE|-`. The earlier form, one record
+  with a unified diff per checkpoint that changed the path, and the `--lines` flag
+  that selected the line-level form are gone.
+  - **Output:** one path given as an argument prints one JSON object. Several
+    paths, or any use of `--paths-from`, print a JSON array with one entry per path
+    in order; a path that fails gets an entry with `target_path` and `error` and
+    the command still exits 0. A directory is an error.
+  - **Result:** the path's version at the checkpoint as runs of lines, each with
+    the checkpoint that introduced it (`original` for the rootfs), `origins` with
+    the line count per checkpoint, and `versions` with every checkpoint that
+    changed the path and its change type (added, modified, metadata, deleted),
+    oldest first. Lines are traced backward from the target version, and versions
+    that no surviving line comes from are not read. Lines are matched between
+    consecutive versions by an exact longest common subsequence that keeps
+    non-blank lines first; past a work budget the match comes from the bounded
+    diff and the result has `approximate: true`.
   - **Limits:** a version with a NUL byte in its first 8000 bytes or larger than
-    512 MiB is binary and has no lines; neither blame reads such a file into memory.
-    A text version is read whole.
+    512 MiB is binary and has no lines; blame does not read such a file into
+    memory. A text version is read whole. A path absent at the checkpoint has
+    `exists: false` and no lines; `versions` still lists its changes.
+  - Several paths are blamed in parallel. The text that the walks of one command
+    hold at once is bounded (`blameDiffBudgetBytes`); a file too large for the
+    bound is blamed alone.
   - The README and `docs/architecture.md` do not describe `diff` or `blame` yet.
 - **Script names.** Tests are named `test-*.sh` and benchmarks `bench-*.sh`:
   `scripts/demo.sh` is now `scripts/test-basic.sh`, `scripts/benchmark.sh` is

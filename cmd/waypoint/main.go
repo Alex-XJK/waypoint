@@ -118,7 +118,7 @@ func main() {
 		fmt.Println("  exec <session> <fork-id> -- '<command>'      - Run one bash command line in a fork")
 		fmt.Println("  cp <session> <source> <destination>          - Copy host path <-> fork-id:/path")
 		fmt.Println("  diff <session> <checkpoint-id> <checkpoint-id> [--dir D] - Show diff between two checkpoints (--dir: restrict to directory D)")
-		fmt.Println("  blame <session> <checkpoint-id> <path>... [--lines] [--paths-from FILE|-] - Blame paths from a checkpoint through its ancestors (--lines: the checkpoint that introduced each line)")
+		fmt.Println("  blame <session> <checkpoint-id> <path>... [--paths-from FILE|-] - Show the checkpoint that introduced each line of paths at a checkpoint")
 		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
 		fmt.Println("  create <session> <checkpoint-id>             - Legacy alias for checkpoint")
 		fmt.Println("  fork-exec <session> <fork-id> <command>      - Legacy alias for exec")

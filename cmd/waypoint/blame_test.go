@@ -19,12 +19,12 @@ func TestParseBlameArgs(t *testing.T) {
 		wantErr string
 	}{
 		{in: []string{"/app/a"}, want: blameArgs{paths: []string{"/app/a"}}},
-		{in: []string{"/a", "--lines", "/b"}, want: blameArgs{paths: []string{"/a", "/b"}, lines: true}},
+		{in: []string{"/a", "/b"}, want: blameArgs{paths: []string{"/a", "/b"}}},
 		{in: []string{"--paths-from", "-"}, want: blameArgs{pathsFrom: "-"}},
-		{in: []string{"--paths-from=list.txt", "--lines"}, want: blameArgs{pathsFrom: "list.txt", lines: true}},
-		{in: []string{"--lines", "--paths-from", "list.txt", "/c"}, want: blameArgs{paths: []string{"/c"}, lines: true, pathsFrom: "list.txt"}},
-		{in: []string{"--lines", "--", "--literal"}, want: blameArgs{paths: []string{"--literal"}, lines: true}},
-		{in: []string{"--lines"}, wantErr: "no path"},
+		{in: []string{"--paths-from=list.txt"}, want: blameArgs{pathsFrom: "list.txt"}},
+		{in: []string{"--paths-from", "list.txt", "/c"}, want: blameArgs{paths: []string{"/c"}, pathsFrom: "list.txt"}},
+		{in: []string{"--", "--literal"}, want: blameArgs{paths: []string{"--literal"}}},
+		{in: nil, wantErr: "no path"},
 		{in: []string{"/a", "--paths-from"}, wantErr: "requires a value"},
 		{in: []string{"/a", "--paths-from="}, wantErr: "requires a value"},
 		{in: []string{"/a", "--paths-from", ""}, wantErr: "requires a value"},
@@ -116,10 +116,10 @@ func TestWriteBlameSingleAndMany(t *testing.T) {
 	}
 
 	var single bytes.Buffer
-	if err := writeBlameSingle(chain, "/a", true, &single); err != nil {
+	if err := writeBlameSingle(chain, "/a", &single); err != nil {
 		t.Fatal(err)
 	}
-	var singleRes waypoint.BlameLinesResult
+	var singleRes waypoint.BlameResult
 	if err := json.Unmarshal(single.Bytes(), &singleRes); err != nil {
 		t.Fatalf("single JSON decode failed: %v\n%s", err, single.String())
 	}
@@ -128,7 +128,7 @@ func TestWriteBlameSingleAndMany(t *testing.T) {
 	}
 
 	var many bytes.Buffer
-	if err := writeBlameMany(chain, []string{"/a", "b", "/"}, true, &many); err != nil {
+	if err := writeBlameMany(chain, []string{"/a", "b", "/"}, &many); err != nil {
 		t.Fatal(err)
 	}
 	var items []map[string]any
@@ -149,7 +149,7 @@ func TestWriteBlameSingleAndMany(t *testing.T) {
 	}
 
 	many.Reset()
-	if err := writeBlameMany(chain, nil, true, &many); err != nil {
+	if err := writeBlameMany(chain, nil, &many); err != nil {
 		t.Fatal(err)
 	}
 	if many.String() != "[]\n" {

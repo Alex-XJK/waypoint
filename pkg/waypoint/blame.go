@@ -1,11 +1,10 @@
 package waypoint
 
-// File-level and line-level blame across a checkpoint's OverlayFS layer chain.
+// Line-level blame across a checkpoint's OverlayFS layer chain.
 //
 // LoadBlameChain resolves a checkpoint's base rootfs and ancestor layer chain
 // once. Blame follows one path through each layer with O(1) per-layer component
-// lookup (lookupLayer / advance) and builds unified-diff records concurrently.
-// BlameLines reuses the same layer walk to collect versions, then traces line
+// lookup (lookupLayer / advance) to collect its versions, then traces line
 // origins backward from the target version using matchLines, stopping early
 // once all lines are attributed or a deletion/binary boundary is reached.
 
@@ -18,29 +17,13 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 
-	"github.com/aymanbagabas/go-udiff"
 	"golang.org/x/sys/unix"
 )
 
 // blameOriginID names the base rootfs as the origin of a line or version.
 const blameOriginID = "original"
-
-type BlameResult struct {
-	TargetPath   string            `json:"target_path"`
-	TargetCkptID string            `json:"target_checkpoint_id"`
-	Records      []BlameCkptRecord `json:"blamed_checkpoints"`
-}
-
-type BlameCkptRecord struct {
-	CheckpointID string     `json:"checkpoint_id"`
-	ChangeType   ChangeType `json:"change_type"`
-	LineByLine   []string   `json:"line_by_line_diff"`
-	// Binary is set when a version of the file is binary; the record then has no lines.
-	Binary bool `json:"binary,omitempty"`
-}
 
 // BlameVersion is one change of the target path along the chain.
 type BlameVersion struct {
@@ -55,12 +38,13 @@ type BlameLineRun struct {
 	Text         []string `json:"text"`  // the lines without their "\n" terminators
 }
 
-// BlameLinesResult annotates each line of a path's version at a checkpoint with
+// BlameResult annotates each line of a path's version at a checkpoint with
 // the checkpoint that introduced it.
-type BlameLinesResult struct {
-	TargetPath   string         `json:"target_path"`
-	TargetCkptID string         `json:"target_checkpoint_id"`
-	Versions     []BlameVersion `json:"versions"`
+type BlameResult struct {
+	TargetPath   string `json:"target_path"`
+	TargetCkptID string `json:"target_checkpoint_id"`
+	// Versions lists the checkpoints that changed the path, oldest first.
+	Versions []BlameVersion `json:"versions"`
 	// Exists is false when the path is absent at the target checkpoint.
 	Exists   bool     `json:"exists"`
 	FileType FileType `json:"file_type,omitempty"`
@@ -127,12 +111,12 @@ func isWhiteoutInfo(path string, info os.FileInfo) (bool, error) {
 	return false, nil
 }
 
-// blameDiffBudgetBytes bounds the file content that diffs running at the same
-// time hold in memory.
+// blameDiffBudgetBytes bounds the file content that the walks of one chain
+// hold in memory at the same time.
 const blameDiffBudgetBytes = 96 << 20
 
-// diffBudget admits diffs while their inputs fit in blameDiffBudgetBytes. A
-// diff larger than the budget runs alone.
+// diffBudget admits walks while their texts fit in blameDiffBudgetBytes. A
+// walk larger than the budget runs alone.
 type diffBudget struct {
 	mu     sync.Mutex
 	freed  *sync.Cond
@@ -146,7 +130,7 @@ func newDiffBudget() *diffBudget {
 	return b
 }
 
-// acquire waits until a diff reading size bytes may run and returns the
+// acquire waits until a walk holding size bytes may run and returns the
 // function that ends it.
 func (b *diffBudget) acquire(size int64) (release func()) {
 	b.mu.Lock()
@@ -170,25 +154,6 @@ func (b *diffBudget) acquire(size int64) (release func()) {
 const blameBinarySniffBytes = 8000
 
 var blameBigFileBytes int64 = 512 << 20
-
-// isBinaryFile reports whether the regular file at path, of the given size,
-// counts as binary. buf holds the bytes it looks at.
-func isBinaryFile(path string, size int64, buf []byte) (bool, error) {
-	if size > blameBigFileBytes {
-		return true, nil
-	}
-	file, err := os.Open(path)
-	if err != nil {
-		return false, fmt.Errorf("read file %s: %w", path, err)
-	}
-	defer file.Close()
-	sniffLen := min(len(buf), blameBinarySniffBytes)
-	n, err := io.ReadFull(file, buf[:sniffLen])
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
-		return false, fmt.Errorf("read file %s: %w", path, err)
-	}
-	return bytes.IndexByte(buf[:n], 0) >= 0, nil
-}
 
 // sniffedFile holds an open regular file whose first blameBinarySniffBytes
 // bytes have already been checked for NUL. If eof is true, the entire file is
@@ -273,21 +238,6 @@ func pathsDiffer(prevPath, nextPath string, bufs *compareBufs) (bool, error) {
 	return openFilesDiffer(prevFile, nextFile, nextPath, bufs)
 }
 
-// readFileString reads a file into a string without a second copy.
-func readFileString(path string, size int64) (string, error) {
-	file, err := os.Open(path)
-	if err != nil {
-		return "", fmt.Errorf("read file %s: %w", path, err)
-	}
-	defer file.Close()
-	var content strings.Builder
-	content.Grow(int(size))
-	if _, err := io.Copy(&content, file); err != nil {
-		return "", fmt.Errorf("read file %s: %w", path, err)
-	}
-	return content.String(), nil
-}
-
 // modifiedChangeType is the change type of an event that replaces one version
 // of the target with another. A layer that holds a regular file with
 // unchanged content changed only its metadata.
@@ -319,132 +269,6 @@ func eventChangeType(event *blameEvent, bufs *compareBufs) (ChangeType, error) {
 		return "", err
 	}
 	return modifiedChangeType(event, prevSize, nextSize, prevRegular, nextRegular, bufs)
-}
-
-// buildBlameRecord turns an event into its record, with the change as
-// unified-diff lines. A change to or from a binary version is reported
-// without lines, as git log -p does.
-func buildBlameRecord(event *blameEvent, bufs *compareBufs, budget *diffBudget) (BlameCkptRecord, error) {
-	record := BlameCkptRecord{CheckpointID: event.next.ckptID, ChangeType: event.change, LineByLine: []string{}}
-	fail := func(err error) (BlameCkptRecord, error) {
-		return BlameCkptRecord{}, fmt.Errorf("construct diff for checkpoints %s, %s: %w", event.prev.ckptID, event.next.ckptID, err)
-	}
-
-	var prevSize, nextSize int64
-	var prevRegular, nextRegular bool
-	var err error
-	if event.change != ChangeTypeAdded {
-		if prevSize, prevRegular, err = regularSize(event.prev.rootViewPath); err != nil {
-			return fail(err)
-		}
-	}
-	if event.change != ChangeTypeDeleted {
-		if nextSize, nextRegular, err = regularSize(event.next.rootViewPath); err != nil {
-			return fail(err)
-		}
-	}
-	switch event.change {
-	case ChangeTypeAdded:
-		if !nextRegular {
-			return record, nil
-		}
-	case ChangeTypeDeleted:
-		if !prevRegular {
-			return record, nil
-		}
-	default:
-		if record.ChangeType, err = modifiedChangeType(event, prevSize, nextSize, prevRegular, nextRegular, bufs); err != nil {
-			return fail(err)
-		}
-		if !prevRegular || !nextRegular || record.ChangeType == ChangeTypeMetadata {
-			return record, nil
-		}
-	}
-
-	if (prevRegular && prevSize > blameBigFileBytes) || (nextRegular && nextSize > blameBigFileBytes) {
-		record.Binary = true
-		return record, nil
-	}
-
-	var prevSniff, nextSniff sniffedFile
-	if prevRegular {
-		var binary bool
-		prevSniff, binary, err = openAndSniff(event.prev.rootViewPath, prevSize, bufs.left)
-		if err != nil {
-			return fail(err)
-		}
-		if binary {
-			record.Binary = true
-			return record, nil
-		}
-		defer prevSniff.close()
-	}
-	if nextRegular {
-		var binary bool
-		nextSniff, binary, err = openAndSniff(event.next.rootViewPath, nextSize, bufs.right)
-		if err != nil {
-			return fail(err)
-		}
-		if binary {
-			record.Binary = true
-			return record, nil
-		}
-		defer nextSniff.close()
-	}
-
-	defer budget.acquire(prevSize + nextSize)()
-	var prevText, nextText string
-	if prevRegular {
-		if prevText, err = prevSniff.readString(event.prev.rootViewPath, prevSize); err != nil {
-			return fail(err)
-		}
-	}
-	if nextRegular {
-		if nextText, err = nextSniff.readString(event.next.rootViewPath, nextSize); err != nil {
-			return fail(err)
-		}
-	}
-	if diff := udiff.Unified(event.prev.ckptID, event.next.ckptID, prevText, nextText); diff != "" {
-		record.LineByLine = strings.Split(strings.TrimSuffix(diff, "\n"), "\n")
-	}
-	return record, nil
-}
-
-// buildBlameRecords builds the records of events, in order, on up to
-// compareWorkers goroutines.
-func buildBlameRecords(events []*blameEvent) ([]BlameCkptRecord, error) {
-	return buildBlameRecordsWithBudget(events, newDiffBudget())
-}
-
-func buildBlameRecordsWithBudget(events []*blameEvent, budget *diffBudget) ([]BlameCkptRecord, error) {
-	records := make([]BlameCkptRecord, len(events))
-	errs := make([]error, len(events))
-	var next atomic.Int64
-	var failed atomic.Bool
-	var wg sync.WaitGroup
-	for range min(compareWorkers, len(events)) {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			bufs := newCompareBufs()
-			for !failed.Load() {
-				i := int(next.Add(1)) - 1
-				if i >= len(events) {
-					return
-				}
-				if records[i], errs[i] = buildBlameRecord(events[i], bufs, budget); errs[i] != nil {
-					failed.Store(true)
-				}
-			}
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
-	}
-	return records, nil
 }
 
 // layerEntry is what one layer holds at the target path.
@@ -573,7 +397,7 @@ func normalizePath(targetDir string) (string, error) {
 }
 
 // BlameChain is the resolved layer chain of a ready checkpoint, reusable across
-// multiple path lookups and safe for concurrent Blame / BlameLines calls.
+// multiple path lookups and safe for concurrent Blame calls.
 type BlameChain struct {
 	m            *Manager
 	targetCkptID string
@@ -605,68 +429,46 @@ func (m *Manager) LoadBlameChain(ckptID string) (*BlameChain, error) {
 }
 
 // walk follows target (normalized) from the original rootfs through each layer
-// using O(1) per-layer component lookup. It returns the state after the base
-// rootfs, the final state at the target checkpoint, and the layer events.
-func (c *BlameChain) walk(target string) (initial state, final state, events []*blameEvent, err error) {
+// using O(1) per-layer component lookup. It returns the state at the target
+// checkpoint and the layer events.
+func (c *BlameChain) walk(target string) (final state, events []*blameEvent, err error) {
 	st := &state{ckptID: blameOriginID}
 	if _, err := advanceLayer(st, c.originalDir, blameOriginID, target, false); err != nil {
-		return state{}, state{}, nil, err
+		return state{}, nil, err
 	}
-	initial = *st
 	for _, id := range c.layerIDs {
 		event, err := advanceLayer(st, c.m.checkpointUpperDir(id), id, target, true)
 		if err != nil {
-			return state{}, state{}, nil, err
+			return state{}, nil, err
 		}
 		if event != nil {
 			events = append(events, event)
 		}
 	}
 	if len(events) == 0 && st.isDir {
-		return state{}, state{}, nil, fmt.Errorf("path %s is a directory, blame does not support directory targets", target)
+		return state{}, nil, fmt.Errorf("path %s is a directory, blame does not support directory targets", target)
 	}
-	return initial, *st, events, nil
+	return *st, events, nil
 }
 
-// Blame returns the file-level hunk blame for path at the chain's target checkpoint.
-func (c *BlameChain) Blame(path string) (*BlameResult, error) {
-	target, err := normalizePath(path)
-	if err != nil {
-		return nil, err
-	}
-	_, _, events, err := c.walk(target)
-	if err != nil {
-		return nil, err
-	}
-	records, err := buildBlameRecordsWithBudget(events, c.budget)
-	if err != nil {
-		return nil, err
-	}
-	return &BlameResult{
-		TargetPath:   target,
-		TargetCkptID: c.targetCkptID,
-		Records:      records,
-	}, nil
-}
-
-// BlameLines annotates every line of path's version at the chain's target
+// Blame annotates every line of path's version at the chain's target
 // checkpoint with the checkpoint that introduced it ("original" for lines of
 // the base rootfs).
 //
 // Versions are collected from the cheap O(1) layer walk; line origins are then
 // traced backward from the target version so deleted, binary, symlink, or
 // overwritten history is skipped without reading or diffing dead versions.
-func (c *BlameChain) BlameLines(path string) (*BlameLinesResult, error) {
+func (c *BlameChain) Blame(path string) (*BlameResult, error) {
 	target, err := normalizePath(path)
 	if err != nil {
 		return nil, err
 	}
-	_, finalSt, events, err := c.walk(target)
+	finalSt, events, err := c.walk(target)
 	if err != nil {
 		return nil, err
 	}
 
-	res := &BlameLinesResult{
+	res := &BlameResult{
 		TargetPath:   target,
 		TargetCkptID: c.targetCkptID,
 		Versions:     make([]BlameVersion, len(events)),
@@ -821,24 +623,18 @@ func (c *BlameChain) BlameLines(path string) (*BlameLinesResult, error) {
 	return res, nil
 }
 
-// BlameBatch runs Blame or BlameLines across paths using up to compareWorkers
-// goroutines with a bounded in-flight window and calls emit strictly in input
-// order on the caller's goroutine. A per-path error is delivered to emit rather
-// than aborting the batch; returning a non-nil error from emit stops the batch
-// and returns that error.
-func (c *BlameChain) BlameBatch(paths []string, lines bool, emit func(path string, result any, err error) error) error {
+// BlameBatch runs Blame across paths using up to compareWorkers goroutines
+// with a bounded in-flight window and calls emit strictly in input order on
+// the caller's goroutine. A per-path error is delivered to emit rather than
+// aborting the batch; returning a non-nil error from emit stops the batch and
+// returns that error.
+func (c *BlameChain) BlameBatch(paths []string, emit func(path string, result *BlameResult, err error) error) error {
 	if len(paths) == 0 {
 		return nil
 	}
-	runOne := func(path string) (any, error) {
-		if lines {
-			return c.BlameLines(path)
-		}
-		return c.Blame(path)
-	}
 	if len(paths) == 1 || compareWorkers <= 1 {
 		for _, path := range paths {
-			res, err := runOne(path)
+			res, err := c.Blame(path)
 			if err := emit(path, res, err); err != nil {
 				return err
 			}
@@ -849,7 +645,7 @@ func (c *BlameChain) BlameBatch(paths []string, lines bool, emit func(path strin
 	type batchItem struct {
 		index  int
 		path   string
-		result any
+		result *BlameResult
 		err    error
 	}
 	workers := min(compareWorkers, len(paths))
@@ -888,7 +684,7 @@ func (c *BlameChain) BlameBatch(paths []string, lines bool, emit func(path strin
 					continue
 				default:
 				}
-				res, err := runOne(paths[i])
+				res, err := c.Blame(paths[i])
 				done <- batchItem{index: i, path: paths[i], result: res, err: err}
 			}
 		}()

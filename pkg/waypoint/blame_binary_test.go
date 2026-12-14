@@ -2,22 +2,30 @@ package waypoint
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
-// recordsOfVersions blames a file whose successive versions have the given
-// contents.
-func recordsOfVersions(t *testing.T, contents ...string) []BlameCkptRecord {
+// blameOfVersions blames a file that checkpoints c0, c1, ... write with the
+// given contents, at the last of them.
+func blameOfVersions(t *testing.T, contents ...string) *BlameResult {
 	t.Helper()
-	records, err := buildBlameRecords(eventsOfVersions(t, contents))
-	if err != nil {
-		t.Fatal(err)
+	ids := make([]string, len(contents))
+	for i := range contents {
+		ids[i] = fmt.Sprintf("c%d", i)
 	}
-	return records
+	m, _, upper := newBlameTestChain(t, ids...)
+	for i, content := range contents {
+		writeTestFile(t, filepath.Join(upper(ids[i]), "app/file.txt"), content)
+	}
+	return blameOf(t, m, ids[len(ids)-1], "/app/file.txt")
 }
 
+// A binary target has no lines, and no line is traced through a binary version.
 func TestBlameBinaryVersionsHaveNoLines(t *testing.T) {
 	const text, otherText = "one\ntwo\n", "one\n2\n"
 	const binary, otherBinary = "\x7fELF\x00\x01\x02\n", "\x7fELF\x00\x03\x04\n"
@@ -26,49 +34,63 @@ func TestBlameBinaryVersionsHaveNoLines(t *testing.T) {
 		prev, next string
 		change     ChangeType
 		binary     bool
-		lines      bool
+		origins    map[string]int
 	}{
-		{"text to text", text, otherText, ChangeTypeModified, false, true},
-		{"text to binary", text, binary, ChangeTypeModified, true, false},
-		{"binary to text", binary, text, ChangeTypeModified, true, false},
-		{"binary to other binary", binary, otherBinary, ChangeTypeModified, true, false},
-		{"same binary content", binary, binary, ChangeTypeMetadata, false, false},
-		{"same text content", text, text, ChangeTypeMetadata, false, false},
+		{"text to text", text, otherText, ChangeTypeModified, false, map[string]int{"c0": 1, "c1": 1}},
+		{"text to binary", text, binary, ChangeTypeModified, true, map[string]int{}},
+		{"binary to text", binary, text, ChangeTypeModified, false, map[string]int{"c1": 2}},
+		{"binary to other binary", binary, otherBinary, ChangeTypeModified, true, map[string]int{}},
+		{"same binary content", binary, binary, ChangeTypeMetadata, true, map[string]int{}},
+		{"same text content", text, text, ChangeTypeMetadata, false, map[string]int{"c0": 2}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			record := recordsOfVersions(t, tc.prev, tc.next)[1]
-			if record.ChangeType != tc.change || record.Binary != tc.binary || (len(record.LineByLine) > 0) != tc.lines {
-				t.Fatalf("record = %s binary=%v with %d lines, want %s binary=%v lines=%v",
-					record.ChangeType, record.Binary, len(record.LineByLine), tc.change, tc.binary, tc.lines)
+			res := blameOfVersions(t, tc.prev, tc.next)
+			if got := res.Versions[1].ChangeType; got != tc.change {
+				t.Errorf("change type = %s, want %s", got, tc.change)
+			}
+			if res.Binary != tc.binary || !reflect.DeepEqual(res.Origins, tc.origins) || (len(res.Lines) > 0) != (len(tc.origins) > 0) {
+				t.Errorf("binary=%v origins=%v with %d runs, want binary=%v origins=%v",
+					res.Binary, res.Origins, len(res.Lines), tc.binary, tc.origins)
 			}
 		})
 	}
 }
 
-func TestBlameAddedAndDeletedBinaryFile(t *testing.T) {
-	events := eventsOfVersions(t, []string{"\x00\x01\x02"})
-	added := events[0]
-	deleted := &blameEvent{prev: added.next, next: state{ckptID: "c1"}, change: ChangeTypeDeleted}
-	records, err := buildBlameRecords([]*blameEvent{added, deleted})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i, want := range []ChangeType{ChangeTypeAdded, ChangeTypeDeleted} {
-		if r := records[i]; r.ChangeType != want || !r.Binary || len(r.LineByLine) != 0 {
-			t.Fatalf("record %d = %s binary=%v with %d lines, want %s, binary, no lines", i, r.ChangeType, r.Binary, len(r.LineByLine), want)
-		}
-	}
+func TestBlameAddedThenDeletedFile(t *testing.T) {
+	for _, tc := range []struct {
+		name, content string
+		binary        bool
+		lines         int
+	}{
+		{"binary", "\x00\x01\x02", true, 0},
+		{"text", "one\n", false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, _, upper := newBlameTestChain(t, "c0", "c1")
+			writeTestFile(t, filepath.Join(upper("c0"), "f"), tc.content)
+			// a directory at the path hides the file
+			if err := os.MkdirAll(filepath.Join(upper("c1"), "f"), 0755); err != nil {
+				t.Fatal(err)
+			}
 
-	// The same for a text file keeps its lines.
-	records = recordsOfVersions(t, "one\n")
-	if r := records[0]; r.ChangeType != ChangeTypeAdded || r.Binary || len(r.LineByLine) == 0 {
-		t.Fatalf("added text file: %s binary=%v with %d lines", r.ChangeType, r.Binary, len(r.LineByLine))
+			added := blameOf(t, m, "c0", "/f")
+			if !added.Exists || added.Binary != tc.binary || added.LineCount != tc.lines {
+				t.Errorf("added: exists=%v binary=%v lines=%d, want binary=%v lines=%d",
+					added.Exists, added.Binary, added.LineCount, tc.binary, tc.lines)
+			}
+			gone := blameOf(t, m, "c1", "/f")
+			want := []BlameVersion{{"c0", ChangeTypeAdded}, {"c1", ChangeTypeDeleted}}
+			if gone.Exists || gone.Binary || len(gone.Lines) != 0 || !reflect.DeepEqual(gone.Versions, want) {
+				t.Errorf("deleted: exists=%v binary=%v runs=%d versions=%+v, want absent with %+v",
+					gone.Exists, gone.Binary, len(gone.Lines), gone.Versions, want)
+			}
+		})
 	}
 }
 
 // As in git, only the first 8000 bytes are looked at.
-func TestIsBinaryFileLooksAtTheFirst8000Bytes(t *testing.T) {
+func TestOpenAndSniffLooksAtTheFirst8000Bytes(t *testing.T) {
 	withNULAt := func(index, size int) string {
 		content := []byte(strings.Repeat("x", size))
 		content[index] = 0
@@ -91,46 +113,46 @@ func TestIsBinaryFileLooksAtTheFirst8000Bytes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "f")
 			writeTestFile(t, path, tc.content)
-			got, err := isBinaryFile(path, int64(len(tc.content)), bufs.left)
+			file, got, err := openAndSniff(path, int64(len(tc.content)), bufs.left)
 			if err != nil {
 				t.Fatal(err)
 			}
+			file.close()
 			if got != tc.want {
-				t.Fatalf("isBinaryFile = %v, want %v", got, tc.want)
+				t.Fatalf("binary = %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestBlameTreatsVeryLargeFilesAsBinary(t *testing.T) {
-	saved := blameBigFileBytes
-	blameBigFileBytes = 64
-	defer func() { blameBigFileBytes = saved }()
-
-	small, large := "short\n", strings.Repeat("a long line of text\n", 10)
-	records := recordsOfVersions(t, small, small+"more\n", large, large+"more\n")
-	want := []bool{false, false, true, true}
-	for i, record := range records {
-		if record.Binary != want[i] || (len(record.LineByLine) == 0) != want[i] {
-			t.Fatalf("record %d: binary=%v with %d lines, want binary=%v", i, record.Binary, len(record.LineByLine), want[i])
+// The JSON of a result: binary appears only when set, and empty lists stay lists.
+func TestBlameResultJSON(t *testing.T) {
+	encode := func(res *BlameResult) string {
+		t.Helper()
+		data, err := json.Marshal(res)
+		if err != nil {
+			t.Fatal(err)
 		}
+		return string(data)
 	}
-}
+	const versions = `"versions":[{"checkpoint_id":"c0","change_type":"added"},{"checkpoint_id":"c1","change_type":"modified"}]`
 
-func TestBlameRecordJSONMarksBinaryOnly(t *testing.T) {
-	records := recordsOfVersions(t, "one\n", "\x00\x01")
-	text, err := json.Marshal(records[0])
-	if err != nil {
-		t.Fatal(err)
+	text := encode(blameOfVersions(t, "one\n", "one\ntwo\n"))
+	if want := `{"target_path":"/app/file.txt","target_checkpoint_id":"c1",` + versions +
+		`,"exists":true,"file_type":"regular","line_count":2,"origins":{"c0":1,"c1":1},` +
+		`"lines":[{"checkpoint_id":"c0","start":1,"text":["one"]},{"checkpoint_id":"c1","start":2,"text":["two"]}]}`; text != want {
+		t.Errorf("text result = %s\nwant          %s", text, want)
 	}
-	if strings.Contains(string(text), "binary") {
-		t.Fatalf("text record mentions binary: %s", text)
+
+	binary := encode(blameOfVersions(t, "one\n", "\x00\x01"))
+	if want := `{"target_path":"/app/file.txt","target_checkpoint_id":"c1",` + versions +
+		`,"exists":true,"file_type":"regular","binary":true,"line_count":0,"origins":{},"lines":[]}`; binary != want {
+		t.Errorf("binary result = %s\nwant            %s", binary, want)
 	}
-	binary, err := json.Marshal(records[1])
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := `{"checkpoint_id":"c1","change_type":"modified","line_by_line_diff":[],"binary":true}`; string(binary) != want {
-		t.Fatalf("binary record = %s\nwant %s", binary, want)
+
+	m, _, _ := newBlameTestChain(t, "c1")
+	absent := encode(blameOf(t, m, "c1", "/nowhere"))
+	if want := `{"target_path":"/nowhere","target_checkpoint_id":"c1","versions":[],"exists":false,"line_count":0,"origins":{},"lines":[]}`; absent != want {
+		t.Errorf("absent result = %s\nwant            %s", absent, want)
 	}
 }

@@ -12,12 +12,11 @@ import (
 	"github.com/Alex-XJK/waypoint/pkg/waypoint"
 )
 
-const blameUsage = "Usage: blame <session> <checkpoint-id> <path>... [--lines] [--paths-from FILE|-]"
+const blameUsage = "Usage: blame <session> <checkpoint-id> <path>... [--paths-from FILE|-]"
 
 // blameArgs is the parsed tail of `blame <session> <checkpoint-id> ...`.
 type blameArgs struct {
 	paths     []string
-	lines     bool
 	pathsFrom string // file with one path per line, or "-" for stdin
 }
 
@@ -42,8 +41,6 @@ func parseBlameArgs(rest []string) (blameArgs, error) {
 		switch {
 		case arg == "--":
 			flagsDone = true
-		case arg == "--lines":
-			a.lines = true
 		case arg == "--paths-from":
 			if i+1 >= len(rest) || rest[i+1] == "" {
 				return a, errors.New("--paths-from requires a value")
@@ -87,14 +84,8 @@ func readBlamePaths(r io.Reader) ([]string, error) {
 	return paths, scanner.Err()
 }
 
-func writeBlameSingle(chain *waypoint.BlameChain, path string, lines bool, out io.Writer) error {
-	var res any
-	var err error
-	if lines {
-		res, err = chain.BlameLines(path)
-	} else {
-		res, err = chain.Blame(path)
-	}
+func writeBlameSingle(chain *waypoint.BlameChain, path string, out io.Writer) error {
+	res, err := chain.Blame(path)
 	if err != nil {
 		return err
 	}
@@ -108,13 +99,13 @@ func writeBlameSingle(chain *waypoint.BlameChain, path string, lines bool, out i
 
 // writeBlameMany streams a JSON array with one entry per path in input order.
 // A path that fails gets a blameError entry instead of failing the whole batch.
-func writeBlameMany(chain *waypoint.BlameChain, paths []string, lines bool, out io.Writer) error {
+func writeBlameMany(chain *waypoint.BlameChain, paths []string, out io.Writer) error {
 	if _, err := io.WriteString(out, "["); err != nil {
 		return err
 	}
 	wrote := 0
-	err := chain.BlameBatch(paths, lines, func(path string, res any, err error) error {
-		item := res
+	err := chain.BlameBatch(paths, func(path string, res *waypoint.BlameResult, err error) error {
+		var item any = res
 		if err != nil {
 			item = blameError{TargetPath: path, Error: err.Error()}
 		}
@@ -146,8 +137,8 @@ func writeBlameMany(chain *waypoint.BlameChain, paths []string, lines bool, out 
 	return err
 }
 
-// runBlame prints one JSON object for a single path given as an argument (the
-// original output), and a JSON array, one entry per path in order, otherwise.
+// runBlame prints one JSON object for a single path given as an argument, and
+// a JSON array, one entry per path in order, otherwise.
 func runBlame(sessionID, ckptID string, a blameArgs) error {
 	paths := append([]string(nil), a.paths...)
 	if a.pathsFrom != "" {
@@ -175,10 +166,10 @@ func runBlame(sessionID, ckptID string, a blameArgs) error {
 		return err
 	}
 	if len(a.paths) == 1 && a.pathsFrom == "" {
-		return writeBlameSingle(chain, paths[0], a.lines, os.Stdout)
+		return writeBlameSingle(chain, paths[0], os.Stdout)
 	}
 	out := bufio.NewWriter(os.Stdout)
-	if err := writeBlameMany(chain, paths, a.lines, out); err != nil {
+	if err := writeBlameMany(chain, paths, out); err != nil {
 		return err
 	}
 	return out.Flush()

@@ -60,7 +60,7 @@ func writeTestOpaqueDirectory(t *testing.T, path string) {
 	}
 }
 
-func assertChangeType(t *testing.T, records []BlameCkptRecord, expected ...ChangeType) {
+func assertChangeType(t *testing.T, records []BlameVersion, expected ...ChangeType) {
 	t.Helper()
 
 	if len(records) != len(expected) {
@@ -86,7 +86,7 @@ func TestCheckDir_AddFile(t *testing.T) {
 		visible: false,
 		ckptID:  "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	found, err := checkDir(root, "/", target, prev, &records, "checkpoint-1")
 	if err != nil {
@@ -122,7 +122,7 @@ func TestCheckDir_ModifyFile(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	found, err := checkDir(root, "/", target, prev, &records, "checkpoint-1")
 	if err != nil {
@@ -157,7 +157,7 @@ func TestCheckDir_SameContentCopyIsMetadata(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	found, err := checkDir(root, "/", target, prev, &records, "checkpoint-1")
 	if err != nil {
@@ -167,9 +167,6 @@ func TestCheckDir_SameContentCopyIsMetadata(t *testing.T) {
 		t.Fatal("expected target to be found")
 	}
 	assertChangeType(t, records, ChangeTypeMetadata)
-	if len(records[0].LineByLine) != 0 {
-		t.Errorf("line diff = %v, want none", records[0].LineByLine)
-	}
 
 	// A later layer with new content is a modification again.
 	nextRoot := t.TempDir()
@@ -180,7 +177,7 @@ func TestCheckDir_SameContentCopyIsMetadata(t *testing.T) {
 	assertChangeType(t, records, ChangeTypeMetadata, ChangeTypeModified)
 }
 
-// A symlink that is created again has no line diff; it stays a modification.
+// A symlink that is created again stays a modification.
 func TestCheckDir_RecreatedSymlinkIsModified(t *testing.T) {
 	root := t.TempDir()
 	target := "/app/link"
@@ -198,7 +195,7 @@ func TestCheckDir_RecreatedSymlinkIsModified(t *testing.T) {
 	}
 
 	prev := &state{visible: true, rootViewPath: oldLink, ckptID: "previous"}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 	if _, err := checkDir(root, "/", target, prev, &records, "checkpoint-1"); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +220,7 @@ func TestCheckDir_ReplaceAncestorWithRegularFile(t *testing.T) {
 	// Current checkpoint: /app/repl is replaced by a regular file.
 	writeTestFile(t, filepath.Join(root, "app", "repl"), "replacement\n")
 
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	found, err := checkDir(root, "/", target, &prev, &records, "checkpoint-2")
 	if err != nil {
@@ -266,7 +263,7 @@ func TestCheckDir_ReplaceAncestorWithSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	found, err := checkDir(root, "/", target, prev, &records, "checkpoint-1")
 	if err != nil {
@@ -304,7 +301,7 @@ func TestCheckDir_ReplaceFileWithDirectory(t *testing.T) {
 	// Current checkpoint: /app/file.txt is replaced by a directory.
 	writeTestFile(t, filepath.Join(root, "app", "file.txt", "inner.txt"), "inner\n")
 
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	found, err := checkDir(root, "/", target, prev, &records, "checkpoint-1")
 	if err != nil {
@@ -337,7 +334,7 @@ func TestCheckDir_RecreatedDirectoryAddsFile(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	// First checkpoint: replace the directory with a regular file.
 	firstLayer := t.TempDir()
@@ -392,7 +389,7 @@ func TestCheckDir_ReplaceAncestorThenModifyRecreatedFile(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	// First checkpoint: replace ancestor with a regular file.
 	firstLayer := t.TempDir()
@@ -462,7 +459,7 @@ func TestCheckDir_DeleteFileWithCharacterDeviceWhiteout(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	// Current checkpoint: target is replaced by a 0:0 character device.
 	root := t.TempDir()
@@ -502,7 +499,7 @@ func TestCheckDir_DeleteDirectoryWithCharacterDeviceWhiteout(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	// Current checkpoint: directory is replaced by a 0:0 character device.
 	root := t.TempDir()
@@ -541,7 +538,7 @@ func TestCheckDir_UnrelatedFileModified_NoBlame(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "checkpoint-1",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	// Current layer only modifies an unrelated file. The target does not
 	// appear in this layer.
@@ -584,7 +581,7 @@ func TestCheckDir_OpaqueDirectoryDeletesTarget(t *testing.T) {
 		rootViewPath: oldFile,
 		ckptID:       "previous",
 	}
-	var records []BlameCkptRecord
+	var records []BlameVersion
 
 	// Current checkpoint: /app/repl is opaque and does not contain the
 	// target, so the lower-layer target is hidden.
