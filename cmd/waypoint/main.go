@@ -557,7 +557,24 @@ func main() {
 		}
 
 	case "cp":
-		if err := runCopy(os.Args[2:]); err != nil {
+		if len(os.Args) != 5 {
+			fmt.Println("Usage: cp <session> <host-path> <fork-id>:/<path>")
+			fmt.Println("       cp <session> <fork-id>:/<path> <host-path>")
+			os.Exit(1)
+		}
+		sessionID := os.Args[2]
+		source, err := parseCopyEndpoint(os.Args[3])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error copying: %v\n", err)
+			os.Exit(1)
+		}
+		destination, err := parseCopyEndpoint(os.Args[4])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error copying: %v\n", err)
+			os.Exit(1)
+		}
+
+		if err := runCopy(sessionID, source, destination); err != nil {
 			fmt.Fprintf(os.Stderr, "Error copying: %v\n", err)
 			os.Exit(1)
 		}
