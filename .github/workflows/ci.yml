@@ -52,7 +52,7 @@ jobs:
         run: bash scripts/test-bash-completion.sh
 
       - name: Go tests
-        run: go test -covermode=atomic -coverprofile=unit.coverage.out ./...
+        run: go test -race -covermode=atomic -coverprofile=unit.coverage.out ./...
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
