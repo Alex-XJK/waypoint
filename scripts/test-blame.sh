@@ -57,15 +57,18 @@ blame_to() {
   "$W" blame "$SESSION" "$ckpt" "$@" >"$OUT/$name.json" 2>"$OUT/$name.err"
 }
 # field <name> <python expression on j>: prints a value from a saved result.
-field() { python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); print(eval(sys.argv[2]))' "$OUT/$1.json" "$2" 2>/dev/null; }
-# is <name> <python expression on j> <expected>: compares a value of a saved result.
+field() { python3 -c 'import json,sys; j=json.load(open(sys.argv[1])); e=j[0] if j else None; print(eval(sys.argv[2]))' "$OUT/$1.json" "$2" 2>/dev/null; }
+# is <name> <python expression> <expected>: compares a value of a saved result;
+# j is the array and e its first entry.
 is() { [ "$(field "$1" "$2")" = "$3" ]; }
-# versions <name>: prints "checkpoint:change ..." of a saved result.
-versions() { field "$1" '" ".join(v["checkpoint_id"] + ":" + v["change_type"] for v in j["versions"])'; }
-# lines <name>: prints "checkpoint:start:line|line ..." of a saved result.
-lines() { field "$1" '" ".join(r["checkpoint_id"] + ":" + str(r["start"]) + ":" + "|".join(r["text"]) for r in j["lines"])'; }
-# origins <name>: prints "checkpoint:count ..." of a saved result, sorted.
-origins() { field "$1" '" ".join(k + ":" + str(v) for k, v in sorted(j["origins"].items()))'; }
+# versions <name>: prints "checkpoint:change ..." of the first entry.
+versions() { field "$1" '" ".join(v["checkpoint_id"] + ":" + v["change_type"] for v in e["versions"])'; }
+# lines <name>: prints "checkpoint:start:line|line ..." of the first entry.
+lines() { field "$1" '" ".join(r["checkpoint_id"] + ":" + str(r["start"]) + ":" + "|".join(r["text"]) for r in e["lines"])'; }
+# origins <name>: prints "checkpoint:count ..." of the first entry, sorted.
+origins() { field "$1" '" ".join(k + ":" + str(v) for k, v in sorted(e["origins"].items()))'; }
+# error_entry <name>: true when the result is one entry with the path and an error.
+error_entry() { is "$1" '[sorted(x) for x in j]' "[['error', 'target_path']]"; }
 # peak_rss_kb <command...>: prints the command's peak resident memory in kB,
 # or -1 if it fails.
 peak_rss_kb() {
@@ -160,10 +163,11 @@ STATE_BEFORE="$(host_state)"
 say "2. blame of one path"
 # ---------------------------------------------------------------------------
 check "blame C /data/app.py exits 0" blame_to app C /data/app.py
-check "target_path is /data/app.py" is app 'j["target_path"]' /data/app.py
-check "target_checkpoint_id is C" is app 'j["target_checkpoint_id"]' C
+check "one path: an array with one entry" is app 'type(j).__name__, len(j)' "('list', 1)"
+check "target_path is /data/app.py" is app 'e["target_path"]' /data/app.py
+check "target_checkpoint_id is C" is app 'e["target_checkpoint_id"]' C
 check "exists, a regular text file of 5 lines" \
-  is app '(j["exists"], j["file_type"], j.get("binary", False), j["line_count"])' "(True, 'regular', False, 5)"
+  is app '(e["exists"], e["file_type"], e.get("binary", False), e["line_count"])' "(True, 'regular', False, 5)"
 check "edited in B and C: two modified versions" [ "$(versions app)" = "B:modified C:modified" ]
 check "each line has the checkpoint that introduced it" \
   [ "$(lines app)" = "C:1:x original:2:a B:3:B original:4:c B:5:d" ]
@@ -189,7 +193,7 @@ check "blame C /data/del.txt exits 0" blame_to del C /data/del.txt
 check "deleted in B and written again in C" [ "$(versions del)" = "B:deleted C:added" ]
 check "deleted and written again: the line is C's" [ "$(lines del)" = "C:1:d2" ]
 check "blame B /data/del.txt exits 0" blame_to delb B /data/del.txt
-check "deleted at B: absent, no lines" is delb '(j["exists"], j["line_count"], j["lines"])' "(False, 0, [])"
+check "deleted at B: absent, no lines" is delb '(e["exists"], e["line_count"], e["lines"])' "(False, 0, [])"
 check "blame C /data/new.txt exits 0" blame_to new C /data/new.txt
 check "created in B and edited in C" [ "$(versions new)" = "B:added C:modified" ]
 check "created in B, appended in C" [ "$(lines new)" = "B:1:n C:2:n2" ]
@@ -197,9 +201,9 @@ check "blame C /data/keep.txt exits 0" blame_to keep C /data/keep.txt
 check "never changed: no versions" [ "$(versions keep)" = "" ]
 check "never changed: the line is the original rootfs's" [ "$(lines keep)" = "original:1:k" ]
 check "blame C /data/nope.txt exits 0" blame_to nope C /data/nope.txt
-check "never existed: absent, no versions" is nope '(j["exists"], j["versions"])' "(False, [])"
+check "never existed: absent, no versions" is nope '(e["exists"], e["versions"])' "(False, [])"
 check "blame C /data/link exits 0" blame_to link C /data/link
-check "a symlink has no lines" is link '(j["exists"], j["file_type"], j["line_count"])' "(True, 'symlink', 0)"
+check "a symlink has no lines" is link '(e["exists"], e["file_type"], e["line_count"])' "(True, 'symlink', 0)"
 
 # ---------------------------------------------------------------------------
 say "3. several paths and --paths-from"
@@ -224,23 +228,26 @@ check "arguments come before the paths of the file" \
   is pboth '[e["target_path"] for e in j]' "['/data/new.txt', '/data/app.py', '/data/chmod.txt']"
 printf '/data/app.py\n' >"$WORK/onepath"
 check "--paths-from with one path exits 0" blame_to pone C --paths-from "$WORK/onepath"
-check "--paths-from with one path is still an array" is pone 'type(j).__name__, len(j)' "('list', 1)"
+check "--paths-from with one path: an array with one entry" is pone 'type(j).__name__, len(j)' "('list', 1)"
 check "a bad path among several exits 0" blame_to mixed C /data/app.py / ../etc/passwd /data/new.txt
 check "the bad paths have an error entry, the others their blame" \
   is mixed '["error" in e for e in j]' "[False, True, True, False]"
-check "a bad path alone is an error" fails blame_to badone C /
-check "a path above the root alone is an error" fails blame_to badup C ../etc/passwd
-check "a directory alone is an error" fails blame_to baddir C /data/sub
+check "a bad path alone exits 0" blame_to badone C /
+check "a bad path alone has an error entry" error_entry badone
+check "a path above the root alone exits 0" blame_to badup C ../etc/passwd
+check "a path above the root alone has an error entry" error_entry badup
+check "a directory alone exits 0" blame_to baddir C /data/sub
+check "a directory alone has an error entry" error_entry baddir
 
 # ---------------------------------------------------------------------------
 say "4. binary and large files"
 # ---------------------------------------------------------------------------
 check "blame C /data/bin.dat exits 0" blame_to bin C /data/bin.dat
 check "a file with a NUL byte: binary, no lines" \
-  is bin '(j["exists"], j["binary"], j["line_count"], j["lines"])' "(True, True, 0, [])"
+  is bin '(e["exists"], e["binary"], e["line_count"], e["lines"])' "(True, True, 0, [])"
 check "its version is still listed" [ "$(versions bin)" = "B:added" ]
 check "blame C /data/big.bin exits 0" blame_to big C /data/big.bin
-check "a 1 GiB file in two versions: binary, no lines" is big '(j["exists"], j["binary"], j["line_count"])' "(True, True, 0)"
+check "a 1 GiB file in two versions: binary, no lines" is big '(e["exists"], e["binary"], e["line_count"])' "(True, True, 0)"
 check "both versions are listed" [ "$(versions big)" = "B:added C:modified" ]
 RSS="$(peak_rss_kb "$W" blame "$SESSION" C /data/big.bin)"
 echo "   peak memory on the 1 GiB file: ${RSS} kB (limit ${MAX_RSS_KB} kB)"

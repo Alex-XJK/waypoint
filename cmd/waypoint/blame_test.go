@@ -22,7 +22,7 @@ func TestReadBlamePaths(t *testing.T) {
 	}
 }
 
-func TestWriteBlameSingleAndMany(t *testing.T) {
+func TestWriteBlame(t *testing.T) {
 	sessionsDir := t.TempDir()
 	infoDir := t.TempDir()
 	t.Setenv("WAYPOINT_SESSIONS_DIR", sessionsDir)
@@ -82,26 +82,38 @@ func TestWriteBlameSingleAndMany(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	var single bytes.Buffer
-	if err := writeBlameSingle(chain, "/a", &single); err != nil {
-		t.Fatal(err)
+	write := func(paths ...string) string {
+		t.Helper()
+		var out bytes.Buffer
+		if err := writeBlame(chain, paths, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
 	}
-	var singleRes waypoint.BlameResult
-	if err := json.Unmarshal(single.Bytes(), &singleRes); err != nil {
-		t.Fatalf("single JSON decode failed: %v\n%s", err, single.String())
-	}
-	if singleRes.TargetPath != "/a" || singleRes.LineCount != 2 {
-		t.Errorf("single result = %+v", singleRes)
+	decode := func(output string) []map[string]any {
+		t.Helper()
+		var items []map[string]any
+		if err := json.Unmarshal([]byte(output), &items); err != nil {
+			t.Fatalf("JSON decode failed: %v\n%s", err, output)
+		}
+		return items
 	}
 
-	var many bytes.Buffer
-	if err := writeBlameMany(chain, []string{"/a", "b", "/"}, &many); err != nil {
-		t.Fatal(err)
+	// One path is an array of one entry.
+	one := write("/a")
+	if !strings.HasPrefix(one, "[\n  {\n") || !strings.HasSuffix(one, "\n  }\n]\n") {
+		t.Errorf("one path is not written as an indented array:\n%s", one)
 	}
-	var items []map[string]any
-	if err := json.Unmarshal(many.Bytes(), &items); err != nil {
-		t.Fatalf("many JSON decode failed: %v\n%s", err, many.String())
+	if items := decode(one); len(items) != 1 || items[0]["target_path"] != "/a" || items[0]["line_count"] != 2.0 {
+		t.Errorf("one path: %v", items)
 	}
+
+	// A path that fails is an error entry, also when it is the only path.
+	if items := decode(write("/")); len(items) != 1 || items[0]["target_path"] != "/" || items[0]["error"] == nil {
+		t.Errorf("root path alone should be one error entry: %v", items)
+	}
+
+	items := decode(write("/a", "b", "/"))
 	if len(items) != 3 {
 		t.Fatalf("got %d items, want 3", len(items))
 	}
@@ -115,11 +127,7 @@ func TestWriteBlameSingleAndMany(t *testing.T) {
 		t.Errorf("root path should be an error entry: %v", items[2])
 	}
 
-	many.Reset()
-	if err := writeBlameMany(chain, nil, &many); err != nil {
-		t.Fatal(err)
-	}
-	if many.String() != "[]\n" {
-		t.Errorf("empty batch = %q, want %q", many.String(), "[]\n")
+	if empty := write(); empty != "[]\n" {
+		t.Errorf("no paths = %q, want %q", empty, "[]\n")
 	}
 }

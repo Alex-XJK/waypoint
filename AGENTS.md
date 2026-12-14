@@ -325,10 +325,12 @@ next one.
   paths, as arguments or from `--paths-from FILE|-`. The earlier form, one record
   with a unified diff per checkpoint that changed the path, and the `--lines` flag
   that selected the line-level form are gone.
-  - **Output:** one path given as an argument prints one JSON object. Several
-    paths, or any use of `--paths-from`, print a JSON array with one entry per path
-    in order; a path that fails gets an entry with `target_path` and `error` and
-    the command still exits 0. A directory is an error.
+  - **Output:** a JSON array with one entry per path in order, also for one path.
+    An entry is written once it and the entries before it are ready. A path that
+    fails (a directory, a path outside the root) gets an entry with `target_path`
+    and `error`, and the command still exits 0. The command fails as a whole for
+    an unknown session or checkpoint, a checkpoint that is not ready, or a paths
+    file that cannot be read.
   - **Result:** the path's version at the checkpoint as runs of lines, each with
     the checkpoint that introduced it (`original` for the rootfs), `origins` with
     the line count per checkpoint, and `versions` with every checkpoint that
