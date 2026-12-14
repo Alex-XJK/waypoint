@@ -129,7 +129,7 @@ func isWhiteoutInfo(path string, info os.FileInfo) (bool, error) {
 
 // blameDiffBudgetBytes bounds the file content that diffs running at the same
 // time hold in memory.
-const blameDiffBudgetBytes = 64 << 20
+const blameDiffBudgetBytes = 96 << 20
 
 // diffBudget admits diffs while their inputs fit in blameDiffBudgetBytes. A
 // diff larger than the budget runs alone.
@@ -706,9 +706,24 @@ func (c *BlameChain) BlameLines(path string) (*BlameLinesResult, error) {
 		res.Binary = true
 		return res, nil
 	}
-	releaseTarget := c.budget.acquire(curSize)
+	// The walk holds the target and the two versions of a step at once. One
+	// reservation for all three lasts until the walk ends.
+	largest := curSize
+	for _, ev := range events {
+		if !ev.prev.visible {
+			continue
+		}
+		size, regular, err := regularSize(ev.prev.rootViewPath)
+		if err != nil {
+			curSniff.close()
+			return nil, err
+		}
+		if regular && size <= blameBigFileBytes {
+			largest = max(largest, size)
+		}
+	}
+	defer c.budget.acquire(curSize + 2*largest)()
 	curText, err := curSniff.readString(finalSt.rootViewPath, curSize)
-	releaseTarget()
 	if err != nil {
 		return nil, err
 	}
@@ -766,15 +781,12 @@ func (c *BlameChain) BlameLines(path string) (*BlameLinesResult, error) {
 				assignRemaining(ckpt)
 				break
 			}
-			releaseStep := c.budget.acquire(prevSize + curSize)
 			prevText, err := prevSniff.readString(ev.prev.rootViewPath, prevSize)
 			if err != nil {
-				releaseStep()
 				return nil, err
 			}
 			prevLines := splitLines(prevText)
 			match, exact := matchLinesWithBudget(prevLines, curLines, &lineBudget)
-			releaseStep()
 			if !exact {
 				res.Approximate = true
 			}
@@ -790,7 +802,6 @@ func (c *BlameChain) BlameLines(path string) (*BlameLinesResult, error) {
 				}
 			}
 			curLines = prevLines
-			curSize = prevSize
 		}
 	}
 	if unresolved > 0 {
