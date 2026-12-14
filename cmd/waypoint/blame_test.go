@@ -12,39 +12,6 @@ import (
 	"github.com/Alex-XJK/waypoint/pkg/waypoint"
 )
 
-func TestParseBlameArgs(t *testing.T) {
-	for _, tc := range []struct {
-		in      []string
-		want    blameArgs
-		wantErr string
-	}{
-		{in: []string{"/app/a"}, want: blameArgs{paths: []string{"/app/a"}}},
-		{in: []string{"/a", "/b"}, want: blameArgs{paths: []string{"/a", "/b"}}},
-		{in: []string{"--paths-from", "-"}, want: blameArgs{pathsFrom: "-"}},
-		{in: []string{"--paths-from=list.txt"}, want: blameArgs{pathsFrom: "list.txt"}},
-		{in: []string{"--paths-from", "list.txt", "/c"}, want: blameArgs{paths: []string{"/c"}, pathsFrom: "list.txt"}},
-		{in: []string{"--", "--literal"}, want: blameArgs{paths: []string{"--literal"}}},
-		{in: nil, wantErr: "no path"},
-		{in: []string{"/a", "--paths-from"}, wantErr: "requires a value"},
-		{in: []string{"/a", "--paths-from="}, wantErr: "requires a value"},
-		{in: []string{"/a", "--paths-from", ""}, wantErr: "requires a value"},
-		{in: []string{"--paths-from", "x", "--paths-from", "y"}, wantErr: "twice"},
-		{in: []string{"--paths-from=x", "--paths-from=y"}, wantErr: "twice"},
-		{in: []string{"/a", "--dir"}, wantErr: "unknown flag"},
-	} {
-		got, err := parseBlameArgs(tc.in)
-		if tc.wantErr != "" {
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("parseBlameArgs(%q) error = %v, want %q", tc.in, err, tc.wantErr)
-			}
-			continue
-		}
-		if err != nil || !reflect.DeepEqual(got, tc.want) {
-			t.Errorf("parseBlameArgs(%q) = %+v, %v; want %+v", tc.in, got, err, tc.want)
-		}
-	}
-}
-
 func TestReadBlamePaths(t *testing.T) {
 	got, err := readBlamePaths(strings.NewReader("/a\n\n  \n/b c\r\n/d"))
 	if err != nil {

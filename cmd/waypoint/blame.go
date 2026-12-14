@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,63 +11,10 @@ import (
 	"github.com/Alex-XJK/waypoint/pkg/waypoint"
 )
 
-const blameUsage = "Usage: blame <session> <checkpoint-id> <path>... [--paths-from FILE|-]"
-
-// blameArgs is the parsed tail of `blame <session> <checkpoint-id> ...`.
-type blameArgs struct {
-	paths     []string
-	pathsFrom string // file with one path per line, or "-" for stdin
-}
-
 // blameError is the JSON entry of a many-path blame for a path that failed.
 type blameError struct {
 	TargetPath string `json:"target_path"`
 	Error      string `json:"error"`
-}
-
-// parseBlameArgs parses the arguments after the checkpoint ID. Before "--",
-// arguments starting with "--" are flags and the rest are paths; after "--",
-// every remaining argument is treated as a path.
-func parseBlameArgs(rest []string) (blameArgs, error) {
-	var a blameArgs
-	flagsDone := false
-	for i := 0; i < len(rest); i++ {
-		arg := rest[i]
-		if flagsDone {
-			a.paths = append(a.paths, arg)
-			continue
-		}
-		switch {
-		case arg == "--":
-			flagsDone = true
-		case arg == "--paths-from":
-			if i+1 >= len(rest) || rest[i+1] == "" {
-				return a, errors.New("--paths-from requires a value")
-			}
-			if a.pathsFrom != "" {
-				return a, errors.New("--paths-from given twice")
-			}
-			a.pathsFrom = rest[i+1]
-			i++
-		case strings.HasPrefix(arg, "--paths-from="):
-			val := strings.TrimPrefix(arg, "--paths-from=")
-			if val == "" {
-				return a, errors.New("--paths-from requires a value")
-			}
-			if a.pathsFrom != "" {
-				return a, errors.New("--paths-from given twice")
-			}
-			a.pathsFrom = val
-		case strings.HasPrefix(arg, "--"):
-			return a, fmt.Errorf("unknown flag: %s", arg)
-		default:
-			a.paths = append(a.paths, arg)
-		}
-	}
-	if len(a.paths) == 0 && a.pathsFrom == "" {
-		return a, errors.New("no path given")
-	}
-	return a, nil
 }
 
 // readBlamePaths reads one path per line; blank lines are skipped.
@@ -139,12 +85,12 @@ func writeBlameMany(chain *waypoint.BlameChain, paths []string, out io.Writer) e
 
 // runBlame prints one JSON object for a single path given as an argument, and
 // a JSON array, one entry per path in order, otherwise.
-func runBlame(sessionID, ckptID string, a blameArgs) error {
-	paths := append([]string(nil), a.paths...)
-	if a.pathsFrom != "" {
+func runBlame(sessionID, ckptID string, paths []string, pathsFrom string) error {
+	single := len(paths) == 1 && pathsFrom == ""
+	if pathsFrom != "" {
 		in := os.Stdin
-		if a.pathsFrom != "-" {
-			f, err := os.Open(a.pathsFrom)
+		if pathsFrom != "-" {
+			f, err := os.Open(pathsFrom)
 			if err != nil {
 				return fmt.Errorf("open paths file: %w", err)
 			}
@@ -165,7 +111,7 @@ func runBlame(sessionID, ckptID string, a blameArgs) error {
 	if err != nil {
 		return err
 	}
-	if len(a.paths) == 1 && a.pathsFrom == "" {
+	if single {
 		return writeBlameSingle(chain, paths[0], os.Stdout)
 	}
 	out := bufio.NewWriter(os.Stdout)

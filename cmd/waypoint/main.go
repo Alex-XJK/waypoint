@@ -606,15 +606,33 @@ func main() {
 
 	case "blame":
 		if len(os.Args) < 5 {
-			fmt.Println(blameUsage)
+			fmt.Println("Usage: blame <session> <checkpoint-id> <path>... [--paths-from FILE|-]")
 			os.Exit(1)
 		}
-		args, err := parseBlameArgs(os.Args[4:])
-		if err != nil {
-			fmt.Printf("Error: %v\n%s\n", err, blameUsage)
-			os.Exit(1)
+		sessionID := os.Args[2]
+		ckptID := os.Args[3]
+		paths := []string{}
+		pathsFrom := ""
+
+		// Arguments that are not flags are paths.
+		for i := 4; i < len(os.Args); i++ {
+			switch arg := os.Args[i]; {
+			case arg == "--paths-from":
+				if i+1 >= len(os.Args) || os.Args[i+1] == "" {
+					fmt.Println("Error: --paths-from requires a value")
+					os.Exit(1)
+				}
+				pathsFrom = os.Args[i+1]
+				i++
+			case strings.HasPrefix(arg, "--"):
+				fmt.Printf("Error: unknown flag: %s\n", arg)
+				os.Exit(1)
+			default:
+				paths = append(paths, arg)
+			}
 		}
-		if err := runBlame(os.Args[2], os.Args[3], args); err != nil {
+
+		if err := runBlame(sessionID, ckptID, paths, pathsFrom); err != nil {
 			fmt.Printf("Error on blame: %v\n", err)
 			os.Exit(1)
 		}

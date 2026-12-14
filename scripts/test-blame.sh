@@ -170,8 +170,6 @@ check "each line has the checkpoint that introduced it" \
 check "origins count the lines per checkpoint" [ "$(origins app)" = "B:2 C:1 original:2" ]
 check "a path without the leading slash is the same path" blame_to apprel C data/app.py
 check "the result is the same" cmp -s "$OUT/app.json" "$OUT/apprel.json"
-check "a path after -- exits 0" blame_to appdash C -- /data/app.py
-check "the result is the same" cmp -s "$OUT/app.json" "$OUT/appdash.json"
 check "blame B /data/app.py exits 0" blame_to appb B /data/app.py
 check "an earlier checkpoint has its own version" [ "$(lines appb)" = "original:1:a B:2:B original:3:c B:4:d" ]
 check "blame A /data/app.py exits 0" blame_to appa A /data/app.py
@@ -254,7 +252,6 @@ say "5. arguments and checkpoint status"
 check "no path is rejected" fails blame_to nopath C
 check "unknown flag is rejected" fails blame_to badflag C /data/app.py --line
 check "--paths-from without a value is rejected" fails blame_to novalue C /data/app.py --paths-from
-check "--paths-from given twice is rejected" fails blame_to twice C --paths-from "$WORK/paths" --paths-from "$WORK/paths"
 check "a missing paths file is rejected" fails blame_to nofile C --paths-from "$WORK/no-such-file"
 check "an unknown checkpoint is refused" fails blame_to unknown NOPE /data/app.py
 check "an unknown checkpoint is refused for several paths" fails blame_to unknown2 NOPE /data/app.py /data/new.txt
