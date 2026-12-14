@@ -120,8 +120,6 @@ func main() {
 		fmt.Println("  diff <session> <checkpoint-id> <checkpoint-id> [--dir D] - Show diff between two checkpoints (--dir: restrict to directory D)")
 		fmt.Println("  blame <session> <checkpoint-id> <path>... [--paths-from FILE|-] - Show the checkpoint that introduced each line of paths at a checkpoint")
 		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
-		fmt.Println("  create <session> <checkpoint-id>             - Legacy alias for checkpoint")
-		fmt.Println("  fork-exec <session> <fork-id> <command>      - Legacy alias for exec")
 		fmt.Println("  destroy <session> <fork-id>                  - Destroy a live fork")
 		fmt.Println("  list <session> [--json]                      - List checkpoints and forks")
 		fmt.Println("  suspend <session>                            - End all live forks; keep checkpoints on disk")
@@ -255,9 +253,9 @@ func main() {
 			fmt.Printf("\nSave the session ID for future operations!\n")
 		}
 
-	case "checkpoint", "create":
+	case "checkpoint":
 		if len(os.Args) != 4 {
-			fmt.Printf("Usage: %s <session> <checkpoint-id>\n", os.Args[1])
+			fmt.Println("Usage: checkpoint <session> <checkpoint-id>")
 			os.Exit(1)
 		}
 		sessionID := os.Args[2]
@@ -348,19 +346,6 @@ func main() {
 		if failed {
 			os.Exit(1)
 		}
-
-	case "fork-exec":
-		// Legacy alias: same contract as exec, minus the `--`.
-		if len(os.Args) < 4 {
-			fmt.Println("Usage: fork-exec <session> <fork-id> '<bash command line>'")
-			os.Exit(1)
-		}
-		command, err := parseExecCommand(os.Args[4:])
-		if err != nil {
-			fmt.Printf("Error: %v\n", err)
-			os.Exit(1)
-		}
-		runExec(os.Args[2], os.Args[3], command)
 
 	case "destroy":
 		if len(os.Args) != 4 {

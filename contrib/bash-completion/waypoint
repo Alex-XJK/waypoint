@@ -257,7 +257,7 @@ _waypoint()
 
     if (( cword == 1 )); then
         _waypoint_complete_words "$cur" \
-            init build checkpoint fork exec cp diff blame snapshot create fork-exec \
+            init build checkpoint fork exec cp diff blame snapshot \
             destroy list suspend cleanup info version --version -v
         return
     fi
@@ -295,7 +295,7 @@ _waypoint()
             fi
             return
             ;;
-        checkpoint|create|fork|exec|fork-exec|cp|diff|blame|destroy|list|suspend|cleanup|info)
+        checkpoint|fork|exec|cp|diff|blame|destroy|list|suspend|cleanup|info)
             if (( cword == 2 )); then
                 _waypoint_complete_sessions "$cur"
                 return
@@ -331,7 +331,7 @@ _waypoint()
                 _waypoint_complete_words "$cur" --n
             fi
             ;;
-        exec|fork-exec|destroy)
+        exec|destroy)
             if (( cword == 3 )); then
                 local status=running
                 [[ "$command" != destroy ]] || status=""

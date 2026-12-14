@@ -128,8 +128,8 @@ waypoint version
 `checkpoint` snapshots `main`; `snapshot` selects a fork. `main` cannot be parked.
 `destroy` removes a selected fork; session teardown uses `suspend` or `cleanup`.
 `suspend` ends the session's live forks while retaining checkpoint history; it does
-not snapshot unsaved fork edits. `create` and `fork-exec` are legacy aliases; prefer
-the primary commands. Names beginning `__waypoint_` are internal re-exec entry points.
+not snapshot unsaved fork edits. Names beginning `__waypoint_` are internal re-exec
+entry points.
 
 `exec` requires `--` followed by exactly one argument: the Bash input string,
 delivered to the fork's shell unchanged. Extra arguments are refused, not joined;

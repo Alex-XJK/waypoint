@@ -161,7 +161,7 @@ has_path() {
 }
 
 complete_words waypoint ''
-for command in init build checkpoint create fork exec fork-exec cp diff blame snapshot destroy list suspend cleanup info version; do
+for command in init build checkpoint fork exec cp diff blame snapshot destroy list suspend cleanup info version; do
     contains "$command"
 done
 for command in restore delete run __waypoint_restore_fork_child __waypoint_flush_images; do
@@ -178,8 +178,8 @@ for command in version --version -v unknown-command; do
     empty
 done
 
-# Session lookup is shared by all session commands, including legacy aliases.
-for command in checkpoint create fork exec fork-exec cp diff blame snapshot destroy list suspend cleanup info; do
+# Session lookup is shared by all session commands.
+for command in checkpoint fork exec cp diff blame snapshot destroy list suspend cleanup info; do
     complete_words waypoint "$command" demo
     exactly demo-session
 done
@@ -223,7 +223,7 @@ complete_words waypoint blame demo-session c-alpha /app/a.py --
 exactly --paths-from
 complete_words waypoint blame demo-session c-alpha /app/a.py /app/b.py --p
 exactly --paths-from
-for command in exec fork-exec snapshot; do
+for command in exec snapshot; do
     complete_words waypoint "$command" demo-session worker
     exactly worker-1
     complete_words waypoint "$command" demo-session idle
@@ -236,12 +236,10 @@ empty
 complete_words waypoint exec other-session ''
 exactly main
 
-for command in checkpoint create; do
-    complete_words waypoint "$command" demo-session ''
-    empty
-    complete_words waypoint "$command" demo-session c
-    empty
-done
+complete_words waypoint checkpoint demo-session ''
+empty
+complete_words waypoint checkpoint demo-session c
+empty
 complete_words waypoint snapshot demo-session worker-1 c
 empty
 complete_words waypoint fork demo-session c-alpha --id ''
@@ -320,10 +318,6 @@ exactly --
 complete_words waypoint exec demo-session worker-1 -- ''
 empty
 complete_words waypoint exec demo-session worker-1 -- cat host
-empty
-complete_words waypoint fork-exec demo-session worker-1 ''
-empty
-complete_words waypoint fork-exec demo-session worker-1 cat host
 empty
 for command in destroy suspend info checkpoint; do
     case $command in
