@@ -115,22 +115,38 @@ CASES=(
   "diff: $FILES files added|diff touched copied"
   "diff: $FILES files removed|diff copied removed"
   "diff: large files changed over $CKPTS checkpoints|diff c0 $LAST"
+)
+BLAME_CASES=(
   "blame: small file|blame $LAST /w/small.txt"
   "blame: file beside $FILES others|blame removed /w/many/f1"
   "blame: large file touched in every checkpoint|blame $LAST /w/touched.txt"
   "blame: large file, one line appended each time|blame $LAST /w/appended.txt"
   "blame: large binary file|blame $LAST /w/data.bin"
 )
+# A baseline whose blame has a --lines flag gives the same result only with
+# it. One from before line-level blame has nothing to compare with.
+BASELINE_BLAME_FLAG=""
+if [ -n "$BASELINE_BIN" ]; then
+  case "$("$BASELINE_BIN" blame 2>&1 || true)" in
+    *--lines*) BASELINE_BLAME_FLAG=--lines ;;
+    *--paths-from*) ;;
+    *) BLAME_CASES=(); echo "the baseline has no line-level blame: blame is not timed" ;;
+  esac
+fi
+CASES+=(${BLAME_CASES[@]+"${BLAME_CASES[@]}"})
 BUILDS=("$W")
 [ -z "$BASELINE_BIN" ] || BUILDS=("$BASELINE_BIN" "$W")
 
 # run_case <binary> <key> <diff|blame> <args...>: runs it once and appends its
 # wall-clock ms to $WORK/t.<key>.
 run_case() {
-  local bin="$1" key="$2" t0; shift 2
+  local bin="$1" key="$2" t0 extra=(); shift 2
   [ "$1" != diff ] || rm -rf "$WORK/s/$SESSION/diffs"
+  if [ "$1" = blame ] && [ "$bin" = "$BASELINE_BIN" ] && [ -n "$BASELINE_BLAME_FLAG" ]; then
+    extra=("$BASELINE_BLAME_FLAG")
+  fi
   t0=$EPOCHREALTIME
-  "$bin" "$1" "$SESSION" "${@:2}" >/dev/null 2>"$WORK/err" ||
+  "$bin" "$1" "$SESSION" "${@:2}" ${extra[@]+"${extra[@]}"} >/dev/null 2>"$WORK/err" ||
     { echo "$bin $* failed: $(cat "$WORK/err")" >&2; exit 1; }
   awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f\n", (b - a) * 1000 }' >>"$WORK/t.$key"
 }
@@ -151,17 +167,17 @@ stats() {
 
 echo
 if [ -n "$BASELINE_BIN" ]; then
-  printf '%-48s %11s %11s %7s   (median ms; ratio = this / baseline)\n' case baseline this ratio
+  printf '%-56s %11s %11s %7s   (median ms; ratio = this / baseline)\n' case baseline this ratio
 else
-  printf '%-48s %9s %9s %9s   (ms)\n' case median min max
+  printf '%-56s %9s %9s %9s   (ms)\n' case median min max
 fi
 for ((c = 0; c < ${#CASES[@]}; c++)); do
   read -r median min max <<<"$(stats "$WORK/t.$c.$((${#BUILDS[@]} - 1))")"
   if [ -n "$BASELINE_BIN" ]; then
     read -r base _ _ <<<"$(stats "$WORK/t.$c.0")"
-    printf '%-48s %11.1f %11.1f %7.2f\n' "${CASES[c]%%|*}" "$base" "$median" \
+    printf '%-56s %11.1f %11.1f %7.2f\n' "${CASES[c]%%|*}" "$base" "$median" \
       "$(awk -v a="$median" -v b="$base" 'BEGIN { print (b > 0 ? a / b : 0) }')"
   else
-    printf '%-48s %9.1f %9.1f %9.1f\n' "${CASES[c]%%|*}" "$median" "$min" "$max"
+    printf '%-56s %9.1f %9.1f %9.1f\n' "${CASES[c]%%|*}" "$median" "$min" "$max"
   fi
 done

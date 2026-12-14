@@ -118,7 +118,7 @@ func main() {
 		fmt.Println("  exec <session> <fork-id> -- '<command>'      - Run one bash command line in a fork")
 		fmt.Println("  cp <session> <source> <destination>          - Copy host path <-> fork-id:/path")
 		fmt.Println("  diff <session> <checkpoint-id> <checkpoint-id> [--dir D] - Show diff between two checkpoints (--dir: restrict to directory D)")
-		fmt.Println("  blame <session> <checkpoint-id> <path> 		- Blame a path from a checkpoint through its ancestors")
+		fmt.Println("  blame <session> <checkpoint-id> <path>... [--paths-from FILE|-] - Show the checkpoint that introduced each line of paths at a checkpoint")
 		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
 		fmt.Println("  create <session> <checkpoint-id>             - Legacy alias for checkpoint")
 		fmt.Println("  fork-exec <session> <fork-id> <command>      - Legacy alias for exec")
@@ -606,18 +606,33 @@ func main() {
 
 	case "blame":
 		if len(os.Args) < 5 {
-			fmt.Println("Usage: blame <session> <checkpoint-id> <path>")
+			fmt.Println("Usage: blame <session> <checkpoint-id> <path>... [--paths-from FILE|-]")
 			os.Exit(1)
 		}
 		sessionID := os.Args[2]
 		ckptID := os.Args[3]
-		path := os.Args[4]
-		manager, err := waypoint.LoadManager(sessionID)
-		if err != nil {
-			fmt.Printf("Error loading session: %v\n", err)
-			os.Exit(1)
+		paths := []string{}
+		pathsFrom := ""
+
+		// Arguments that are not flags are paths.
+		for i := 4; i < len(os.Args); i++ {
+			switch arg := os.Args[i]; {
+			case arg == "--paths-from":
+				if i+1 >= len(os.Args) || os.Args[i+1] == "" {
+					fmt.Println("Error: --paths-from requires a value")
+					os.Exit(1)
+				}
+				pathsFrom = os.Args[i+1]
+				i++
+			case strings.HasPrefix(arg, "--"):
+				fmt.Printf("Error: unknown flag: %s\n", arg)
+				os.Exit(1)
+			default:
+				paths = append(paths, arg)
+			}
 		}
-		if err := manager.PrintBlame(ckptID, path); err != nil {
+
+		if err := runBlame(sessionID, ckptID, paths, pathsFrom); err != nil {
 			fmt.Printf("Error on blame: %v\n", err)
 			os.Exit(1)
 		}
