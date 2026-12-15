@@ -62,7 +62,8 @@ sources disagree, especially namespace and platform assumptions.
 | `pkg/waypoint/checkpoint.go`, `fork.go` | Checkpoint DAG, live fork lifecycle, materialization, snapshotting, and exec client. |
 | `pkg/waypoint/build.go`, `overlay.go`, `criu.go` | Rootfs staging/Buildah builds, shell startup, OverlayFS, and CRIU orchestration. |
 | `pkg/waypoint/copy.go`, `inspect.go`, `cleanup.go` | Fork-aware file transfer, runtime inspection, and process/mount teardown. |
-| `pkg/waypoint/imagestore.go`, `chain.go`, `criustats.go` | Optional tmpfs image storage/flush, the full-or-incremental dump decision, and phase timing. |
+| `pkg/waypoint/imagestore.go`, `chain.go`, `pagemap.go`, `criustats.go` | Optional tmpfs image storage/flush, the full-or-incremental dump decision with its page counts, and phase timing. |
+| `pkg/waypoint/diff.go`, `diffshell.go`, `blame.go`, `linematch.go` | Comparison of two stored checkpoints (files, processes, session shell) and line-level blame of paths at a checkpoint. |
 | `cmd/bash-init/` | Namespace init and persistent shell supervisor; exec protocol server. |
 | `contrib/bash-completion/`, `scripts/` | Bash completion and executable validation workflows. |
 | `setup`, `Makefile`, `.github/workflows/` | Build/install/check entry points and CI/release automation. |
@@ -296,60 +297,4 @@ noticeably slower by accident.
 Notes on changes since the last release, to fold into the public documents at the
 next one.
 
-- **Full-dump rule (`chain.go`, `pagemap.go`).** With `incremental_dumps` on, a dump
-  is full once the chain's rent reaches `full_dump_ratio` times the price of a full
-  dump, or at `max_chain_sets`.
-  - **Rent:** the time of every restore of the chain's checkpoints above the mean of
-    its first level's restores, with the host's restore time per page for the
-    difference in pages. Restores by any fork count.
-  - **Price:** the host's dump time per page written times the pages only a full dump
-    would write (resident minus dirty). `PAGEMAP_SCAN` (Linux 6.7) counts them in the
-    fork's process tree before the dump; without it they are the pages of the base
-    checkpoint's dump.
-  - **Host times:** least-squares slopes of dump time over pages written and of
-    restore time over pages restored, kept in `.chain-costs.json` of the sessions dir
-    and updated after every snapshot. `.full-dump-rate.json` and a session's
-    `full-dump-rate.json` are no longer written.
-  - **New host:** until the host has measured a dump of a restored tree as large as
-    the fork's, a chain whose full dump is the session's first one is priced from
-    that dump's time per page, about half the real one, so the first chain is cut
-    early. Until it has a restore time per page, a restore that is slower because
-    the tree has more pages counts as rent in full.
-  - **Not counted:** an incremental snapshot's own time also grows with the chain;
-    the rent holds only restores, so under uniform writes a chain is cut a little
-    after its best length. The scan runs before every snapshot of a restored fork
-    and its time (`scan_ms` in the decision) grows with the tree's resident pages.
-  - The README (the `full_dump_ratio` paragraphs and the sessions-dir tree) and
-    `docs/architecture.md` (the `chain.go` entry and the file list) still describe
-    the v0.8.0 rule.
-- **Blame (`blame.go`, `linematch.go`).** `blame` is line-level and takes several
-  paths, as arguments or from `--paths-from FILE|-`. The earlier form, one record
-  with a unified diff per checkpoint that changed the path, and the `--lines` flag
-  that selected the line-level form are gone.
-  - **Output:** a JSON array with one entry per path in order, also for one path.
-    An entry is written once it and the entries before it are ready. A path that
-    fails (a directory, a path outside the root) gets an entry with `target_path`
-    and `error`, and the command still exits 0. The command fails as a whole for
-    an unknown session or checkpoint, a checkpoint that is not ready, or a paths
-    file that cannot be read.
-  - **Result:** the path's version at the checkpoint as runs of lines, each with
-    the checkpoint that introduced it (`original` for the rootfs), `origins` with
-    the line count per checkpoint, and `versions` with every checkpoint that
-    changed the path and its change type (added, modified, metadata, deleted),
-    oldest first. Lines are traced backward from the target version, and versions
-    that no surviving line comes from are not read. Lines are matched between
-    consecutive versions by an exact longest common subsequence that keeps
-    non-blank lines first; past a work budget the match comes from the bounded
-    diff and the result has `approximate: true`.
-  - **Limits:** a version with a NUL byte in its first 8000 bytes or larger than
-    512 MiB is binary and has no lines; blame does not read such a file into
-    memory. A text version is read whole. A path absent at the checkpoint has
-    `exists: false` and no lines; `versions` still lists its changes.
-  - Several paths are blamed in parallel. The text that the walks of one command
-    hold at once is bounded (`blameDiffBudgetBytes`); a file too large for the
-    bound is blamed alone.
-  - The README and `docs/architecture.md` do not describe `diff` or `blame` yet.
-- **Script names.** Tests are named `test-*.sh` and benchmarks `bench-*.sh`:
-  `scripts/demo.sh` is now `scripts/test-basic.sh`, `scripts/benchmark.sh` is
-  `scripts/bench-basic.sh` and `scripts/membench.sh` is `scripts/bench-memory.sh`.
-  The README still names `scripts/demo.sh` and `scripts/benchmark.sh`.
+- None since v0.8.1.
