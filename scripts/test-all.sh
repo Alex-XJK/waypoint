@@ -74,6 +74,9 @@ for key in sessions_dir session_info_dir tmpfs_images_dir; do
 done
 WATCH_DIRS=(/tmp /dev/shm "${WAYPOINT_DIRS[@]}")
 printf 'file %s\n' "${WAYPOINT_DIRS[@]}" > "$TMP/kept"
+# incremental_dumps keeps the host's dump and restore times in the sessions dir.
+d="$(wp_config sessions_dir)"
+[ -n "$d" ] && printf 'file %s/.chain-costs.json\n' "$d" >> "$TMP/kept"
 
 # Host activity that is not Waypoint's, and this script's own directory.
 IGNORE='^mount (/run/user/|/run/credentials/|/run/snapd/|/snap/|/proc/sys/fs/binfmt_misc)'
