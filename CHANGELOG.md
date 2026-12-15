@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.1 — Checkpoint Diff and Blame
+**Compare checkpoints and trace a file's lines to the checkpoints**
+- Added `diff`, which compares the files, processes, and session shell state of two checkpoints without restoring either.
+- Added `blame`, which traces each line of a file at a checkpoint to the checkpoint that introduced it.
+- Reworked the full-dump rule of `incremental_dumps` into a page-scan-based one.
+- Removed the legacy aliases `create` and `fork-exec`; use `checkpoint` and `exec`.
+- Grouped the commands in the help text and added Bash completion for `diff` and `blame`.
+
 ## v0.8.0 — Incremental Memory Checkpoints
 **Checkpoints that write only the memory a fork changed, on Waypoint's own CRIU build**
 - Designed and added incremental memory dumps: a checkpoint or snapshot of a restored fork writes only the memory changed since that restore, chained to the earlier image, and a full dump is taken when the measured cost of the chain calls for one (`incremental_dumps`, off by default).

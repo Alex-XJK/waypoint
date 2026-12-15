@@ -119,7 +119,9 @@ uses only the existing `waypoint list` and `waypoint list <session>` commands,
 with simple text filtering, to complete session, checkpoint, and fork IDs. For
 `cp`, fork IDs are offered as `fork-id:/` prefixes. It recognizes `snapshot`'s
 `--park` flag anywhere among its arguments and offers the required `--`
-separator for `exec`.
+separator for `exec`. For `diff` and `blame` (since v0.8.1) it completes the
+checkpoint IDs, `--dir`, and `--paths-from` with a local file; paths inside a
+checkpoint are not completed.
 
 New checkpoint and fork IDs, fork counts, guest commands, and guest file paths
 remain user-supplied. The current CLI has no guest-filesystem listing command;

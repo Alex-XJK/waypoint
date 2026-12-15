@@ -9,6 +9,8 @@ authors:
     given-names: Tiancheng
   - family-names: Timmaraju
     given-names: Rohan
+  - family-names: Gillai
+    given-names: Danielle
   - family-names: Liargkovas
     given-names: Georgios
   - family-names: Wu
@@ -24,8 +26,8 @@ abstract: >-
   (files, memory and live terminal sessions) and fork it into
   many independent live copies. Built on CRIU and OverlayFS.
 license: Apache-2.0
-version: 0.8.0
-date-released: '2026-11-07'
+version: 0.8.1
+date-released: '2026-12-15'
 preferred-citation:
   type: article
   title: "StateFork: Branchable Infrastructure for Agent Exploration"

@@ -7,8 +7,6 @@ import (
 	"github.com/Alex-XJK/waypoint/pkg/waypoint"
 )
 
-const copyUsage = "Usage: cp <session> <host-path> <fork-id>:/<path>\n       cp <session> <fork-id>:/<path> <host-path>"
-
 type copyEndpoint struct {
 	hostPath  string
 	forkID    string
@@ -19,24 +17,13 @@ func (e copyEndpoint) isFork() bool {
 	return e.forkID != ""
 }
 
-func runCopy(args []string) error {
-	if len(args) != 3 {
-		return fmt.Errorf("%s", copyUsage)
-	}
-
-	source, err := parseCopyEndpoint(args[1])
-	if err != nil {
-		return err
-	}
-	destination, err := parseCopyEndpoint(args[2])
-	if err != nil {
-		return err
-	}
+// runCopy copies source to destination; exactly one of them is in a fork.
+func runCopy(sessionID string, source, destination copyEndpoint) error {
 	if source.isFork() == destination.isFork() {
 		return fmt.Errorf("copy requires exactly one fork path in <fork-id>:/<path> form")
 	}
 
-	manager, err := waypoint.LoadManager(args[0])
+	manager, err := waypoint.LoadManager(sessionID)
 	if err != nil {
 		return fmt.Errorf("load session: %w", err)
 	}

@@ -72,7 +72,7 @@ Two binaries, one library:
 |---|---|
 | `cmd/waypoint` | The CLI. Thin argv dispatch over the `waypoint` package. Also hosts the hidden re-exec entry points: `__waypoint_restore_fork_child` (namespaced restore helper) and `__waypoint_flush_images` (background tmpfs-image flusher). |
 | `cmd/bash-init` | The in-container shell supervisor. Staged inside each session's overlay, checkpointed and restored as part of every fork. See `docs/exec-protocol.md`. |
-| `pkg/waypoint` | Everything else: session/checkpoint/fork lifecycle, CRIU and OverlayFS plumbing, locking. |
+| `pkg/waypoint` | Everything else: session/checkpoint/fork lifecycle, CRIU and OverlayFS plumbing, locking, and the `diff` and `blame` of stored checkpoints. |
 
 ## File-by-file (`pkg/waypoint`)
 
@@ -143,19 +143,37 @@ Two binaries, one library:
 - `chain.go` — the full-or-incremental decision (`incremental_dumps` only).
   Every checkpoint carries a `ChainInfo`: its place in its memory-image chain
   (`Sets` image sets back to the chain's `Root`), what its dump cost (from
-  `stats-dump`), and the `DumpDecision` that produced it. Before dumping a fork
-  whose restore left a parent image set, `decideFullDump` walks the base
-  checkpoint's chain back to its full dump and prices every link: restore time
-  above the root's, per page, from the `restore-stats.jsonl` that `recordRestore`
-  appends on each restore, plus dump time above the chain's first incremental
-  dump. `replacementStat` fits those per-link costs as a line and calls for a
-  full dump once one more link would cost more than the chain's average per
-  snapshot, with `full_dump_ratio` times the estimated extra time of a full dump
-  counted in — the measured full-dump rate (`full-dump-rate.json` of the session,
-  else `.full-dump-rate.json` of the sessions dir, else the session's first dump)
-  times the base's pages. `max_chain_sets` caps the chain, and a base without a
-  chain record gets a full dump. `recordFullDump` updates the rates after each
-  full dump.
+  `stats-dump`), and the `DumpDecision` that produced it; with `phase_stats` on,
+  the `phases` line of a checkpoint or snapshot prints them. Before dumping a fork
+  whose restore left a parent image set, `chainStateFrom` walks the base
+  checkpoint's chain back to its full dump and computes two times. The rent
+  (`chainRent`) is the restore time the chain has added: every restore of the
+  chain's checkpoints, by any fork, from the `restore-stats.jsonl` that
+  `recordRestore` appends on each restore, above the mean of the first restored
+  level's, with the host's restore time per page for the difference in pages.
+  The price is the extra time of a full dump now: the host's dump time per page
+  written times the pages only a full dump would write (resident minus dirty),
+  which `softDirtyPages` (`pagemap.go`) counts in the fork's process tree;
+  without the scan they are the pages of the base checkpoint's dump.
+  `decideFullDump` calls for a full dump once the rent reaches `full_dump_ratio`
+  times the price; `max_chain_sets` caps the chain, and a base without a chain
+  record gets a full dump. The host's times per page are least-squares slopes
+  (`costLine`) of dump time over pages written and of restore time over pages
+  restored, kept in `.chain-costs.json` of the sessions dir and updated by
+  `recordChainCosts` after every snapshot. Until the host has a dump slope that
+  covers the pages to price, a chain whose full dump is the session's first one
+  is priced from that dump's time per page, which is lower, so the first chain
+  is cut early; until it has a restore slope, a restore that is slower because
+  its tree has more pages counts as rent in full. An incremental dump's own
+  time also grows with the chain and is not part of the rent, so under uniform
+  writes a chain is cut a little after its best length.
+- `pagemap.go` — the page counts behind the price. `softDirtyPages` runs the
+  `PAGEMAP_SCAN` ioctl (Linux 6.7) over every process of a fork's tree and
+  counts the pages a full dump would write (resident: present or swapped,
+  neither file pages nor the zero page) and those of them an incremental dump
+  would (soft-dirty: written since the tree's last restore or dump). It runs
+  before every snapshot of a restored fork, and its time (`scan_ms` in the
+  decision) grows with the tree's resident pages.
 - `criustats.go` — the `phase_stats` instrumentation: `RestoreBreakdown` /
   `SnapshotBreakdown` (persisted in fork.json / checkpoint metadata, printed
   as flat `key_ms=` tokens) and a minimal protobuf-varint parser for CRIU's
@@ -177,6 +195,42 @@ Two binaries, one library:
   `InitEnvironment` through the merged view). The sandbox `/dev` is built
   entirely at session start by `bash_init`'s `mountDeviceRuntime` — see the
   `init --shell` walkthrough.
+- `diff.go` — `diff`, the comparison of two checkpoints without restoring
+  either (`PrintDiff`). The filesystem part mounts each checkpoint's layer
+  chain read-only in a workspace under `diffs/` (`setupDiffFS`), takes as
+  candidates the entries of the layers the two chains do not share
+  (`getAllCandidates`), walks only the directories that hold candidates, and
+  compares the candidates on a worker pool. Paths are opened through `os.Root`
+  handles on the two mounts, so a symlink cannot lead a comparison out of a
+  view. The process part (`getProcDiff`) reads `pstree.img` and the
+  `core-<pid>.img` files of both checkpoints with go-criu's `crit`, under the
+  shared images lock, and matches processes by pid; it runs concurrently with
+  the filesystem part. The result is stored next to the workspace and printed
+  as is by a later identical call. `claimDiffWorkspace`, under the session
+  lock, hands out the stored result, a new flocked workspace, or the workspace
+  of a running diff to wait for, and removes a workspace that an interrupted
+  run left behind.
+- `diffshell.go` — the `shell` part of a diff: the session shell's working
+  directory and umask (`fs-<pid>.img`, `files.img`) and its terminal's
+  foreground job and settings (`tty-info.img`). It reads what the kernel knows
+  about the shell, not what lives in bash's memory.
+- `blame.go` — `blame`, the origin of each line of a path at a checkpoint.
+  `LoadBlameChain` resolves the checkpoint's rootfs and layer chain once.
+  `Blame` follows the path through each layer's `upper/` directly, with no
+  mount (`lookupLayer` / `advance`, which handle whiteouts and opaque
+  directories), to collect the versions of the path, then traces the lines of
+  the target version backward with `matchLines` and stops once every line has
+  an origin, so older versions that no surviving line comes from are not read.
+  A version with a NUL byte in its first 8000 bytes or larger than 512 MiB is
+  binary and is not read into memory; a text version is read whole.
+  `BlameBatch` blames several paths in parallel and emits each result once it
+  and the ones before it are ready. `blameDiffBudgetBytes` bounds the text that
+  the walks of one command hold at once, and a file too large for the bound is
+  blamed alone.
+- `linematch.go` — `matchLines`, the line matching between two versions for
+  `blame`: an exact longest common subsequence (Myers' algorithm with
+  linear-space bisection) that keeps non-blank lines first. Past a work budget
+  the match comes from a bounded diff and the result is marked `approximate`.
 
 ## On-disk layout
 
@@ -199,8 +253,12 @@ Two binaries, one library:
                               not by destroy
     restore-stats.jsonl     incremental_dumps only: one line per restore from
                               this checkpoint (criu restore time, pages)
-  full-dump-rate.json       incremental_dumps only: the session's measured
-                              time per page of a full dump (chain.go)
+  diffs/<pair>/             one directory per ordered pair of checkpoints
+                              compared with diff, named by the start of the
+                              two IDs and a hash of both
+    result-v<N>-<hash>.json   the stored result for one --dir
+    temp-<hash>/              the workspace of a running diff: left_mount/
+                              and right_mount/, removed when it ends
   forks/<fork>/
     fork.json               live fork record
     upper/                  this fork's private CoW layer; contains the socket
@@ -213,8 +271,10 @@ Two binaries, one library:
     session.lock            session-wide flock
     fork-<fork>.lock        stable per-fork flock
 
-/tmp/waypoint-sessions/.full-dump-rate.json  the same rate for every session
-                                             in the sessions dir
+/tmp/waypoint-sessions/.chain-costs.json     incremental_dumps only: the host's
+                                             dump and restore times per page,
+                                             from every session in the sessions
+                                             dir (chain.go)
 /tmp/waypoint-sessions-info/<session>.json   global registry (find a session)
 /dev/shm/waypoint/<session>/<ckpt>/          tmpfs images (tmpfs_images only)
 /run/waypoint/<session>/<fork>/netns         network namespace pin, and
@@ -528,7 +588,7 @@ mount. **Never mount `devtmpfs` here.** It is a kernel-wide singleton
 superblock shared with the host's `/dev`; a private mount namespace isolates
 the mount table, not file contents, so mutations like the `/dev/ptmx` symlink
 swap would propagate to the host and break `forkpty(3)` for every unprivileged
-host process until reboot. `scripts/demo.sh` asserts host `/dev/ptmx` integrity
+host process until reboot. `scripts/test-basic.sh` asserts host `/dev/ptmx` integrity
 after every run to keep this invariant honest.
 
 ### `waypoint fork <session> A --id f1`

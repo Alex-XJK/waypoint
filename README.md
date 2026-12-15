@@ -1,14 +1,14 @@
 # <img src="./docs/Waypoint-logo-notext.png" height="30" /> Waypoint
 
-Branchable agent containers: checkpoint a running sandbox (files, memory and live terminal sessions) and fork it into many independent live copies. Built on CRIU and OverlayFS.
+Branchable agent containers: checkpoint a running environment (files, memory and live terminal sessions) and fork it into many independent live copies. Built on CRIU and OverlayFS.
 
 > **Naming note:** Waypoint was previously called **Checkpoint-lite**. Some older blog posts, videos, and public announcements may still use the Checkpoint-lite name; they refer to the same project lineage.
 
 ## Overview 🌟
 
 `waypoint` provides a simple interface to checkpoint running processes and restore them into concurrent live forks,
-while capturing their memory state, live terminal sessions, and filesystem changes. Unlike heavyweight container
-solutions, this tool focuses on minimal overhead by directly orchestrating existing kernel features and redesigning
+while capturing their memory state, live terminal sessions, and filesystem changes. Unlike full container
+engines, this tool focuses on minimal overhead by directly orchestrating existing kernel features and redesigning
 terminal session management.
 
 ### Key Features
@@ -19,7 +19,8 @@ terminal session management.
 - **Multi-Session Support**: Concurrent usage by multiple applications with isolated sessions
 - **Minimal Overhead**: Direct system calls without unnecessary container abstractions
 - **Minimal File IO**: Uses multiple lower-layer designs to achieve true inter-checkpoint deduplication
-- **Incremental Memory Checkpoints**: Snapshots of a restored fork write only the memory it changed, with a full dump taken when measured chain costs call for one (since v0.8.0)
+- **Incremental Memory Checkpoints**: Snapshots of a restored fork write only the memory it changed, with a full dump taken when measured chain costs call for one
+- **Checkpoint Diff and Blame**: Compare two checkpoints, or trace each line of a file to the checkpoint that wrote it, without restoring either
 - **Simple CLI**: Straightforward command-line interface for checkpoint operations
 - **Bash Completion**: Completes commands, flags, host paths, sessions, checkpoints, and live fork IDs
 - **Session Management**: Automatic cleanup and resource management
@@ -178,7 +179,7 @@ sudo env BIN_DIR="$PWD" ./setup install
 
 ```bash
 sudo waypoint version
-# Output: waypoint version v0.8.0
+# Output: waypoint version v0.8.1
 ```
 
 You can also run the root-level host check from the setup script after manual
@@ -192,9 +193,10 @@ sudo ./setup check
 
 The scripted installation includes Bash completion. In v0.7.0, it also completes
 live fork IDs and the `fork-id:/` prefixes used by `cp`, alongside commands, flags,
-session/checkpoint IDs, and local paths. Guest file paths and commands remain
-user-supplied. See [Installing Waypoint](./docs/INSTALL.md#bash-completion) for
-loading the helper in your shell.
+session/checkpoint IDs, and local paths, and since v0.8.1 it covers `diff` and
+`blame`. Guest file paths and commands remain user-supplied. See
+[Installing Waypoint](./docs/INSTALL.md#bash-completion) for loading the helper
+in your shell.
 
 ## Usage 🗂
 
@@ -246,20 +248,15 @@ chain. It needs [our CRIU build](#install-criu) and has no effect while
 `tmpfs_images` is on. Each restore of such a checkpoint leaves a small image set
 under `checkpoints/<ckpt>/next/`, removed together with the session.
 
-With `incremental_dumps` on, Waypoint also decides for every dump whether to extend
-the chain or to start a new one with a full dump. It measures from CRIU's own
-statistics how much each link of the chain adds to restores and dumps, and takes a
-full dump once another link would cost more than the chain's average per snapshot,
-so that the long-run time per snapshot stays lowest. `full_dump_ratio`
-(`WAYPOINT_FULL_DUMP_RATIO`, default `1`) weighs the estimated extra time of a
-full dump in that comparison: `0` makes every dump full, a larger value keeps
-chains longer. `max_chain_sets` (`WAYPOINT_MAX_CHAIN_SETS`, default `128`) caps
-the chain length regardless. Each checkpoint's metadata records the decision and
-its inputs as `chain`, and the `phases` line prints them with `phase_stats` on.
-The cost of a full dump is learned from the full dumps of restored trees and
-remembered per session and per sessions directory; until one has been measured,
-a session prices its first chain from its first dump, which is cheaper, and cuts
-that chain early.
+With `incremental_dumps` on, Waypoint decides for every dump whether to extend the
+chain or to start a new one with a full dump. An incremental dump writes fewer
+pages than a full one, and every link of a chain makes forks from its checkpoints
+slower to restore. `full_dump_ratio` (`WAYPOINT_FULL_DUMP_RATIO`, default `1`)
+sets the balance: a larger value favors incremental dumps and saves more disk
+space, a value closer to `0` favors full dumps, and `0` makes every dump full.
+`max_chain_sets` (`WAYPOINT_MAX_CHAIN_SETS`, default `128`) caps the chain length
+regardless. [docs/architecture.md](./docs/architecture.md) (`chain.go`) describes
+how the decision is made.
 
 `waypoint_log_level` (`WAYPOINT_LOG_LEVEL`, default `2`; since v0.8.0) is the
 CRIU log level of every dump and restore, written to `dump.log` in the checkpoint
@@ -310,8 +307,8 @@ Special options:
 
 #### 1.2. Build Environment with Dockerfile (since v0.5.0)
 
-You can alternatively build a sandbox environment directly with the `build` command, just like a Docker build.
-This will set up a sandboxed environment with the provided Dockerfile and start
+You can alternatively build an environment directly with the `build` command, just like a Docker build.
+This will set up an environment with the provided Dockerfile and start
 the `main` Bash fork in it.
 
 ```bash
@@ -321,10 +318,10 @@ sudo waypoint build /path/to/your/Dockerfile-directory
 Output:
 ```
 (Some build output from buildah...)
-Sandbox environment built successfully!
+Environment built successfully!
 Session ID: a1b2c3d4e5f6g7h8
 Work in this directory: /tmp/waypoint-sessions/a1b2c3d4e5f6g7h8/work
-Sandbox bash PID: 1234
+Shell PID: 1234
 
 Save the session ID for future operations!
 ```
@@ -395,8 +392,7 @@ different fork (see section 4).
 sudo waypoint checkpoint a1b2c3d4e5f6g7h8 checkpoint-name
 ```
 
-Checkpoint IDs must be new names within the session. The legacy `create` command
-remains an alias for `checkpoint`; it also always selects `main`.
+Checkpoint IDs must be new names within the session.
 
 ### 4. Fork and Snapshot
 
@@ -465,7 +461,208 @@ sudo waypoint info a1b2c3d4e5f6g7h8 checkpoint-name
 
 The `info` command prints JSON for system/configuration details, a specific session, or a specific checkpoint.
 
-### 7. Suspend Session
+### 7. Compare Two Checkpoints (since v0.8.1)
+
+`diff` reports what changed from one checkpoint of a session to another: files,
+processes, and the state of the session shell. It reads the checkpoints as they
+are stored, so neither is restored and no fork is created. The example compares
+two checkpoints of `main`, taken before and after a step that edited `/app`,
+started a background job, and changed the shell's directory and umask:
+
+```bash
+sudo waypoint diff a1b2c3d4e5f6g7h8 before-fix after-fix --dir /app
+```
+
+Output:
+```json
+{
+  "from": "before-fix",
+  "to": "after-fix",
+  "filesystem": {
+    "target_dir": "/app",
+    "records": [
+      {
+        "path": "/app/CHANGES",
+        "change_type": "added",
+        "file_type": "regular"
+      },
+      {
+        "path": "/app/main.py",
+        "change_type": "modified",
+        "file_type": "regular"
+      },
+      {
+        "path": "/app/notes.txt",
+        "change_type": "deleted",
+        "file_type": "regular"
+      },
+      {
+        "path": "/app/run.sh",
+        "change_type": "metadata",
+        "file_type": "regular"
+      }
+    ]
+  },
+  "processes": [
+    {
+      "pid": 16,
+      "change_type": "added",
+      "process": {
+        "pid": 16,
+        "pgid": 16,
+        "ppid": 11,
+        "sid": 11,
+        "comm": "sleep"
+      }
+    }
+  ],
+  "shell": {
+    "records": [
+      {
+        "kind": "cwd",
+        "from": "/",
+        "to": "/app"
+      },
+      {
+        "kind": "umask",
+        "from": "0022",
+        "to": "0027"
+      }
+    ]
+  }
+}
+```
+
+- `filesystem` lists the entries below `--dir` that differ, sorted by path.
+  `--dir` is a directory inside the environment and defaults to `/`. An entry is
+  `added`, `deleted`, `modified`, or `metadata`. `modified` means a different
+  file content, symlink target, or device number, or a different type of entry,
+  which is then given as `from_file_type` and `to_file_type`. `metadata` means
+  the same content with different permission bits. Ownership and timestamps are
+  not compared.
+- `processes` matches processes by pid. A pid only in the second checkpoint is
+  `added` and a pid only in the first is `deleted`, each with its `process`
+  record. A pid in both whose parent, process group, session, or command name
+  differs is `modified` and lists the fields under `changes`.
+- `shell` lists the changes to the session shell: its working directory (`cwd`),
+  its `umask`, the terminal's `foreground` job, and the terminal's settings
+  (`tty`). They are read from the checkpoints' process images, so state that
+  lives only in Bash's memory, such as variables, functions, and aliases, is not
+  reported.
+
+Any two finished checkpoints of the session can be compared, in either order and
+also across branches of the history. While it runs, `diff` mounts the two
+checkpoints' filesystems read-only under the session's `diffs/` directory and
+removes the mounts when it is done. The result is kept there: the same
+comparison later prints the stored result, and a call made while the same
+comparison is running waits for it.
+
+### 8. Trace a File's Lines to Checkpoints (since v0.8.1)
+
+`blame` takes a checkpoint and one or more file paths inside the environment. For
+each path it prints the file as it is at that checkpoint, in runs of lines, each
+with the checkpoint that introduced those lines, and it lists every checkpoint in
+the history that changed the path. Like `diff` it reads only stored checkpoints,
+and it mounts nothing:
+
+```bash
+sudo waypoint blame a1b2c3d4e5f6g7h8 after-guard /app/main.py
+```
+
+Output:
+```json
+[
+  {
+    "target_path": "/app/main.py",
+    "target_checkpoint_id": "after-guard",
+    "versions": [
+      {
+        "checkpoint_id": "after-fix",
+        "change_type": "modified"
+      },
+      {
+        "checkpoint_id": "after-guard",
+        "change_type": "modified"
+      }
+    ],
+    "exists": true,
+    "file_type": "regular",
+    "line_count": 8,
+    "origins": {
+      "after-fix": 2,
+      "after-guard": 2,
+      "original": 4
+    },
+    "lines": [
+      {
+        "checkpoint_id": "original",
+        "start": 1,
+        "text": [
+          "import sys",
+          "",
+          "def main():"
+        ]
+      },
+      {
+        "checkpoint_id": "after-fix",
+        "start": 4,
+        "text": [
+          "    print(\"hello, world\")",
+          "    return 0"
+        ]
+      },
+      {
+        "checkpoint_id": "original",
+        "start": 6,
+        "text": [
+          ""
+        ]
+      },
+      {
+        "checkpoint_id": "after-guard",
+        "start": 7,
+        "text": [
+          "if __name__ == \"__main__\":",
+          "    sys.exit(main())"
+        ]
+      }
+    ]
+  }
+]
+```
+
+The output is a JSON array with one entry per path in the order given, also for
+a single path. An entry is printed once it and the entries before it are ready.
+
+- `versions` lists the checkpoints in the target checkpoint's history that
+  changed the path, oldest first, each as `added`, `modified`, `metadata`, or
+  `deleted`.
+- `lines` holds the file in runs of consecutive lines: `start` is the number of
+  the run's first line and `checkpoint_id` the checkpoint that introduced the
+  run. `original` stands for the root filesystem the session started from.
+  `origins` counts the lines per checkpoint.
+- `exists` is `false` for a path that is absent at the checkpoint. The entry then
+  has no lines, and `versions` still lists the path's changes.
+- `binary` is `true` for a file with a NUL byte in its first 8000 bytes or larger
+  than 512 MiB. Such a file has no lines and is not read into memory.
+- `approximate` is `true` when matching the lines of two versions exceeded its
+  work budget and a bounded diff was used instead. Some unchanged lines may then
+  be attributed to a later checkpoint than the one that wrote them.
+
+Several paths are given as arguments, with `--paths-from` and a file that holds
+one path per line, or with `--paths-from -` on standard input:
+
+```bash
+sudo waypoint blame a1b2c3d4e5f6g7h8 after-guard /app/main.py /app/notes.txt
+sudo waypoint blame a1b2c3d4e5f6g7h8 after-guard --paths-from paths.txt
+```
+
+A path that cannot be blamed, such as a directory, gets an entry with only
+`target_path` and `error`, and the command still exits 0. The command fails as a
+whole for an unknown session or checkpoint, a checkpoint that is not finished,
+or a paths file that cannot be read.
+
+### 9. Suspend Session
 
 ```bash
 sudo waypoint suspend a1b2c3d4e5f6g7h8
@@ -481,7 +678,7 @@ For use after a reboot, both session directories must be on durable storage
 (see section 0), and any tmpfs images must have finished flushing to disk. Check
 for teardown or flush warnings before relying on suspension or disk durability.
 
-### 8. Clean Up Session
+### 10. Clean Up Session
 
 ```bash
 sudo waypoint cleanup a1b2c3d4e5f6g7h8
@@ -499,16 +696,20 @@ For debugging, set `preserve_session_on_cleanup` to `true` in the config file, o
 For executable examples with assertions, run:
 
 ```bash
-sudo ./scripts/demo.sh
+sudo ./scripts/test-basic.sh
 sudo ./scripts/test-search-workflow.sh
 ```
 
-The demo covers the CLI lifecycle. The search workflow uses an offline Dockerfile
-and exercises preparation copies, concurrent candidates, recursive snapshots,
-backtracking, result export, and cleanup.
+The basic test covers the CLI lifecycle. The search workflow uses an offline
+Dockerfile and exercises preparation copies, concurrent candidates, recursive
+snapshots, backtracking, result export, and cleanup. `sudo ./scripts/test-all.sh`
+runs these together with the tests of `diff`, `blame`, and the private network
+mode, and checks after each that it left nothing behind on the host.
 
-`sudo ./scripts/benchmark.sh` reports how many milliseconds each basic operation
+`sudo ./scripts/bench-basic.sh` reports how many milliseconds each basic operation
 takes on the current host, in both network modes.
+
+Until v0.8.0 these scripts were named `scripts/demo.sh` and `scripts/benchmark.sh`.
 
 ## Example Workflow 🧩
 
@@ -522,10 +723,10 @@ session ID with the one returned by `build`.
 # Initialize environment using a Dockerfile
 sudo waypoint build /home/docker-tasks/context
 ## (Some build output from buildah...)
-## Sandbox environment built successfully!
+## Environment built successfully!
 ## Session ID: abc123def456
 ## Work in this directory: /tmp/waypoint-sessions/abc123def456/work
-## Sandbox bash PID: 123456
+## Shell PID: 123456
 ##
 ## Save the session ID for future operations!
 
@@ -565,6 +766,9 @@ sudo waypoint fork abc123def456 after-run-A --id runA-next
 sudo waypoint exec abc123def456 runA-next -- 'echo Inherited: $ENV_VAR'
 ## Inherited: finished-A
 
+# See what runA changed under /app since the shared checkpoint
+sudo waypoint diff abc123def456 before-run after-run-A --dir /app
+
 # Backtrack independently to the original state
 sudo waypoint fork abc123def456 before-run --id retry
 sudo waypoint exec abc123def456 retry -- 'echo Original: $ENV_VAR'
@@ -584,7 +788,7 @@ sudo waypoint cleanup abc123def456
 
 ```
 /custom/path/waypoint-sessions/    # Configured sessions directory
-    ├── .full-dump-rate.json        # incremental_dumps: full dump time, all sessions
+    ├── .chain-costs.json           # incremental_dumps: host dump/restore times per page
     └── abc123def456/               # A session
         ├── original/               # Session-owned rootfs, shared read-only
         ├── checkpoints/            # Immutable checkpoint DAG nodes
@@ -605,7 +809,7 @@ sudo waypoint cleanup abc123def456
         │   └── runB/
         ├── metadata/               # Checkpoint metadata
         │   └── before-run.json     # "Metadata" for the before-run checkpoint
-        ├── full-dump-rate.json     # incremental_dumps: measured full dump time
+        ├── diffs/                  # Stored diff results, per checkpoint pair
         ├── locks/                  # Session/fork flocks
         ├── temp/                   # Main shell startup/restore log
         └── work/                   # Canonical merged mountpoint (per-fork)
@@ -646,6 +850,12 @@ The [v0.6.0 diagram](./docs/waypoint-v060.drawio.png) is kept for reference.
 - **Non-destructive**: The source checkpoint is immutable, so one checkpoint can be forked many times
 - **Private Overlay**: Each fork mounts its own overlay (checkpoint layers + a private upper) in its own mount namespace
 - **CRIU Restore**: Rebuilds the fork's process tree from the checkpoint's memory image; the command waits for readiness, and different forks can be restored concurrently. With `incremental_dumps`, the restore also starts tracking the pages the fork changes, for its next dump
+
+### Diff and Blame (since v0.8.1)
+
+- **Stored Checkpoints Only**: Both commands read the sealed layers and CRIU images in place; no process is restored and no fork is created
+- **Diff**: Mounts the two checkpoints' layer chains read-only, compares only the entries found in layers the chains do not share, and reads process and shell state from the CRIU images
+- **Blame**: Follows a path through the layer chain without a mount, then traces the lines of the target version back through the earlier versions
 
 ### Session Isolation
 Each session gets:

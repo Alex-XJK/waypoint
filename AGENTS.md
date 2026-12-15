@@ -62,7 +62,8 @@ sources disagree, especially namespace and platform assumptions.
 | `pkg/waypoint/checkpoint.go`, `fork.go` | Checkpoint DAG, live fork lifecycle, materialization, snapshotting, and exec client. |
 | `pkg/waypoint/build.go`, `overlay.go`, `criu.go` | Rootfs staging/Buildah builds, shell startup, OverlayFS, and CRIU orchestration. |
 | `pkg/waypoint/copy.go`, `inspect.go`, `cleanup.go` | Fork-aware file transfer, runtime inspection, and process/mount teardown. |
-| `pkg/waypoint/imagestore.go`, `chain.go`, `criustats.go` | Optional tmpfs image storage/flush, the full-or-incremental dump decision, and phase timing. |
+| `pkg/waypoint/imagestore.go`, `chain.go`, `pagemap.go`, `criustats.go` | Optional tmpfs image storage/flush, the full-or-incremental dump decision with its page counts, and phase timing. |
+| `pkg/waypoint/diff.go`, `diffshell.go`, `blame.go`, `linematch.go` | Comparison of two stored checkpoints (files, processes, session shell) and line-level blame of paths at a checkpoint. |
 | `cmd/bash-init/` | Namespace init and persistent shell supervisor; exec protocol server. |
 | `contrib/bash-completion/`, `scripts/` | Bash completion and executable validation workflows. |
 | `setup`, `Makefile`, `.github/workflows/` | Build/install/check entry points and CI/release automation. |
@@ -114,6 +115,8 @@ waypoint exec <session> <fork-id> -- <command>
 waypoint cp <session> <host-path> <fork-id>:/<path>
 waypoint cp <session> <fork-id>:/<path> <host-path>
 waypoint snapshot <session> <fork-id> <checkpoint-id> [--park]
+waypoint diff <session> <checkpoint-id> <checkpoint-id> [--dir D]
+waypoint blame <session> <checkpoint-id> <path>... [--paths-from FILE|-]
 waypoint destroy <session> <fork-id>
 waypoint list
 waypoint list <session> [--json]
@@ -126,8 +129,8 @@ waypoint version
 `checkpoint` snapshots `main`; `snapshot` selects a fork. `main` cannot be parked.
 `destroy` removes a selected fork; session teardown uses `suspend` or `cleanup`.
 `suspend` ends the session's live forks while retaining checkpoint history; it does
-not snapshot unsaved fork edits. `create` and `fork-exec` are legacy aliases; prefer
-the primary commands. Names beginning `__waypoint_` are internal re-exec entry points.
+not snapshot unsaved fork edits. Names beginning `__waypoint_` are internal re-exec
+entry points.
 
 `exec` requires `--` followed by exactly one argument: the Bash input string,
 delivered to the fork's shell unchanged. Extra arguments are refused, not joined;
@@ -218,7 +221,7 @@ Choose validation for the affected behavior:
   related logic. `./setup test` also runs the Bash completion tests. These do not
   replace real CRIU/namespace lifecycle checks.
 - For changes to CRIU, mounts, namespaces, lifecycle, `bash_init`, or the exec
-  protocol, run `sudo ./scripts/demo.sh` as the baseline runtime check, plus focused
+  protocol, run `sudo ./scripts/test-basic.sh` as the baseline runtime check, plus focused
   coverage for the change. It rebuilds binaries and asserts CLI behavior and cleanup;
   its Dockerfile section requires Buildah and reports a skip if unavailable.
 - For changes to private network mode, also run `sudo ./scripts/test-private-network.sh`
@@ -228,16 +231,27 @@ Choose validation for the affected behavior:
   `sudo ./scripts/test-ns-last-pid.sh` (new pids after checkpoint, fork, and a
   second-generation fork stay above the restored tree's).
 - For changes to dumps, restores, or `chain.go`, also run
-  `sudo ./scripts/membench.sh` with `INCREMENTAL="0 1"`: it times checkpoints,
+  `sudo ./scripts/bench-memory.sh` with `INCREMENTAL="0 1"`: it times checkpoints,
   snapshots, and forks against a memory-heavy holder, with incremental dumps off
   and on, and asserts the holder's state after every chain. `MEM_MB=128 DEPTH=4
   FORKS=2 PATTERNS=random` is a quick check.
+- For changes to `diff`, also run `sudo ./scripts/test-diff.sh` (records between
+  two checkpoints, argument errors, and refusal of checkpoints that are not ready).
+- For changes to `blame`, also run `sudo ./scripts/test-blame.sh` (results for
+  each kind of change on main's chain and on a fork's, several paths, binary and
+  large files with the peak memory, and argument errors).
 - `sudo ./scripts/test-search-workflow.sh` adds an offline Dockerfile build, file
   transfer, concurrent branching, recursive snapshots/backtracking, export, and
   cleanup workload. Its header documents prerequisites and scaling options.
-- `sudo ./scripts/benchmark.sh` times each basic operation (median/min/max ms) for
+- `sudo ./scripts/bench-basic.sh` times each basic operation (median/min/max ms) for
   comparing hosts or spotting performance regressions; it asserts no behavior
   beyond success and cleanup.
+- `sudo ./scripts/test-all.sh` runs `test-basic.sh`, `test-diff.sh`, `test-blame.sh`,
+  `test-private-network.sh`, and `test-search-workflow.sh` in turn with one build, and
+  after each compares the host with its state before: mounts, pid namespaces,
+  Waypoint processes, session and temporary directories, and Buildah containers and
+  images. Other Waypoint activity on the same host shows up as leftovers. Give it
+  test names to run a subset; `ns-last-pid` is accepted by name.
 - Run Waypoint runtime operations as root through `sudo` or a root test harness.
   Use private test sessions/paths, clean only resources created by the test, and
   verify that their processes and mounts are gone. Use the same registry/config
@@ -246,3 +260,41 @@ Choose validation for the affected behavior:
   verify statements, examples, and links; runtime tests are unnecessary. For test
   changes, exercise the affected tests. Report commands, failures, skips, and coverage
   limits explicitly; do not describe a build or helper test as runtime validation.
+
+The `CI` workflow (`.github/workflows/ci.yml`) runs on pull requests, pushes to
+`main`, release tags, and manual runs. Its unit job checks `gofmt`, runs `go vet`,
+builds for amd64 and arm64, and runs the Bash completion tests and
+`go test -race ./...`.
+Its runtime job installs the host dependencies with `./setup deps-ubuntu` and runs
+`scripts/test-all.sh` as root. That CRIU is the distribution package, so CI covers
+full dumps only: `incremental_dumps` and `scripts/test-ns-last-pid.sh` need our CRIU
+build and are run by hand. Both jobs send coverage to Codecov, the runtime job from a
+`go build -cover` binary; the Codecov statuses are informational
+(`.github/codecov.yml`).
+
+## Performance
+
+Waypoint's operations run on every agent step, so a change must not make them
+noticeably slower by accident.
+
+- Before committing a change to runtime code, compare the build before the change
+  with the build after it, on the same machine: `sudo ./scripts/bench-basic.sh` for
+  the basic operations, `sudo ./scripts/bench-memory.sh` for dumps and restores, and
+  `sudo env BASELINE_BIN=<waypoint before the change> ./scripts/bench-diff-blame.sh`
+  for `diff` and `blame`.
+- Run the two builds in turn (before, after, before, after, ...), several times each,
+  and compare medians. Timing one build after the other in blocks has given false
+  regressions.
+- A difference within the spread between runs of the same build, or a slight cost
+  that comes with the feature, is fine. Report the comparison in relative terms;
+  absolute numbers depend on the host and stay out of commits and pull requests.
+- If an operation gets clearly slower, stop and ask the human developer. Do not
+  decide on your own that the cost is acceptable. If the developer accepts it, the
+  commit has a body that says what got slower and why the change is worth it.
+
+## Development notes
+
+Notes on changes since the last release, to fold into the public documents at the
+next one.
+
+- None since v0.8.1.
