@@ -17,7 +17,7 @@ import (
 	"github.com/Alex-XJK/waypoint/pkg/waypoint"
 )
 
-var Version = "v0.8.1"
+var Version = "v0.8.2-dev"
 
 // printExecResult writes the command output to stdout and exits with the
 // command's own exit code.
