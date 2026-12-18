@@ -314,6 +314,12 @@ func (m *Manager) diffDir(diffID string) string {
 	return filepath.Join(m.diffsDir(), diffID)
 }
 
+// trashDir holds the files of deleted checkpoints until they are removed
+// outside the session lock.
+func (m *Manager) trashDir() string {
+	return filepath.Join(m.baseDir, "trash")
+}
+
 func (m *Manager) sessionLockPath() string {
 	return filepath.Join(m.baseDir, "locks", "session.lock")
 }
@@ -322,6 +328,12 @@ func (m *Manager) forkLockPath(forkID string) string {
 	// Fork roots can be removed while their locks are held. Keep lock paths in
 	// the stable session namespace so their inodes cannot be replaced mid-lock.
 	return filepath.Join(m.baseDir, "locks", "fork-"+forkID+".lock")
+}
+
+// flushLockPath is held for a whole image flush of a checkpoint and by a
+// delete of it.
+func (m *Manager) flushLockPath(checkpointID string) string {
+	return filepath.Join(m.baseDir, "locks", "flush-"+checkpointID+".lock")
 }
 
 // canonicalSocketPath is the shell socket path as seen from inside the

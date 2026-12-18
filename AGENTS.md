@@ -59,7 +59,7 @@ sources disagree, especially namespace and platform assumptions.
 |---|---|
 | `cmd/waypoint/` | CLI parsing, presentation, exit status, and internal re-exec entry points. |
 | `pkg/waypoint/manager.go`, `config.go` | Session registry, paths, configuration, cross-process locks, and atomic record writes. |
-| `pkg/waypoint/checkpoint.go`, `fork.go` | Checkpoint DAG, live fork lifecycle, materialization, snapshotting, and exec client. |
+| `pkg/waypoint/checkpoint.go`, `fork.go`, `delete.go` | Checkpoint DAG, live fork lifecycle, materialization, snapshotting, checkpoint deletion, and exec client. |
 | `pkg/waypoint/build.go`, `overlay.go`, `criu.go` | Rootfs staging/Buildah builds, shell startup, OverlayFS, and CRIU orchestration. |
 | `pkg/waypoint/copy.go`, `inspect.go`, `cleanup.go` | Fork-aware file transfer, runtime inspection, and process/mount teardown. |
 | `pkg/waypoint/imagestore.go`, `chain.go`, `pagemap.go`, `criustats.go` | Optional tmpfs image storage/flush, the full-or-incremental dump decision with its page counts, and phase timing. |
@@ -118,6 +118,7 @@ waypoint snapshot <session> <fork-id> <checkpoint-id> [--park]
 waypoint diff <session> <checkpoint-id> <checkpoint-id> [--dir D]
 waypoint blame <session> <checkpoint-id> <path>... [--paths-from FILE|-]
 waypoint destroy <session> <fork-id>
+waypoint delete <session> <checkpoint-id>
 waypoint list
 waypoint list <session> [--json]
 waypoint info [session [checkpoint-id]]
@@ -128,6 +129,9 @@ waypoint version
 
 `checkpoint` snapshots `main`; `snapshot` selects a fork. `main` cannot be parked.
 `destroy` removes a selected fork; session teardown uses `suspend` or `cleanup`.
+`delete` removes a checkpoint only when no other checkpoint and no fork record
+lists it in `LayerIDs`; it removes the checkpoint's layer and memory images
+together, and the ID can be used again.
 `suspend` ends the session's live forks while retaining checkpoint history; it does
 not snapshot unsaved fork edits. Names beginning `__waypoint_` are internal re-exec
 entry points.
@@ -240,6 +244,11 @@ Choose validation for the affected behavior:
 - For changes to `blame`, also run `sudo ./scripts/test-blame.sh` (results for
   each kind of change on main's chain and on a fork's, several paths, binary and
   large files with the peak memory, and argument errors).
+- For changes to `delete` or to what references a checkpoint, also run
+  `sudo ./scripts/test-delete.sh` (refusal while a checkpoint or fork uses it,
+  removal and reuse of the ID, a fork or destroy and a delete of one checkpoint
+  at once, images still on tmpfs, and a chain next to a deleted branch), and
+  once with `WAYPOINT_INCREMENTAL_DUMPS=1` on a host with our CRIU.
 - `sudo ./scripts/test-search-workflow.sh` adds an offline Dockerfile build, file
   transfer, concurrent branching, recursive snapshots/backtracking, export, and
   cleanup workload. Its header documents prerequisites and scaling options.
@@ -247,11 +256,12 @@ Choose validation for the affected behavior:
   comparing hosts or spotting performance regressions; it asserts no behavior
   beyond success and cleanup.
 - `sudo ./scripts/test-all.sh` runs `test-basic.sh`, `test-diff.sh`, `test-blame.sh`,
-  `test-private-network.sh`, and `test-search-workflow.sh` in turn with one build, and
-  after each compares the host with its state before: mounts, pid namespaces,
-  Waypoint processes, session and temporary directories, and Buildah containers and
-  images. Other Waypoint activity on the same host shows up as leftovers. Give it
-  test names to run a subset; `ns-last-pid` is accepted by name.
+  `test-delete.sh`, `test-private-network.sh`, and `test-search-workflow.sh` in
+  turn with one build, and after each compares the host with its state before:
+  mounts, pid namespaces, Waypoint processes, session and temporary directories,
+  and Buildah containers and images. Other Waypoint activity on the same host
+  shows up as leftovers. Give it test names to run a subset; `ns-last-pid` is
+  accepted by name.
 - Run Waypoint runtime operations as root through `sudo` or a root test harness.
   Use private test sessions/paths, clean only resources created by the test, and
   verify that their processes and mounts are gone. Use the same registry/config
@@ -297,4 +307,6 @@ noticeably slower by accident.
 Notes on changes since the last release, to fold into the public documents at the
 next one.
 
-- None since v0.8.1.
+- New `delete <session> <checkpoint-id>` (`pkg/waypoint/delete.go`): removes a
+  checkpoint that nothing references and refuses one that is referenced.
+  Marking a referenced checkpoint and reclaiming it later is not done yet.

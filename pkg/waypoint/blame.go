@@ -300,6 +300,12 @@ func lookupLayerWithOverlay(layerRoot, targetPath string, overlay bool) (layerEn
 			if !overlay {
 				return layerUntouched, "", nil
 			}
+			// A layer whose checkpoint was deleted during the walk.
+			if i == 0 {
+				if _, err := os.Lstat(layerRoot); err != nil {
+					return layerUntouched, "", fmt.Errorf("layer %s: %w", layerRoot, err)
+				}
+			}
 			// An opaque directory above the missing entry hides the lower layers.
 			for j := len(ancestors) - 1; j >= 0; j-- {
 				opaque, err := isOpaque(ancestors[j])
