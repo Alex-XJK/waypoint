@@ -111,6 +111,26 @@ func lockFlush(path string) (func(), error) {
 	}, nil
 }
 
+// tryLockFlush is lockFlush without waiting; busy reports that a flush holds
+// the lock.
+func tryLockFlush(path string) (unlock func(), busy bool, err error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, true, nil
+		}
+		return nil, false, err
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+	}, false, nil
+}
+
 // spawnImageFlusher starts the detached flush helper for a checkpoint. Each
 // CLI command is a short-lived process, so "async" means a re-exec that
 // outlives us (same pattern as the restore helper). Best-effort: on failure

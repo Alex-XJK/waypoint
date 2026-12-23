@@ -122,7 +122,7 @@ func main() {
 		fmt.Println("  fork <session> <checkpoint-id> [--id ID] [--n K] - Materialize live fork(s)")
 		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
 		fmt.Println("  destroy <session> <fork-id>                  - Destroy a live fork")
-		fmt.Println("  delete <session> <checkpoint-id>             - Delete a checkpoint that no checkpoint or fork uses")
+		fmt.Println("  delete <session> <checkpoint-id>             - Delete a checkpoint; its files go once nothing uses them")
 		fmt.Println()
 		fmt.Println("Fork access commands:")
 		fmt.Println("  exec <session> <fork-id> -- '<command>'      - Run one bash command line in a fork")
@@ -389,11 +389,17 @@ func main() {
 			fmt.Printf("Error loading session: %v\n", err)
 			os.Exit(1)
 		}
-		if err := manager.DeleteCheckpoint(checkpointID); err != nil {
+		refs, err := manager.DeleteCheckpoint(checkpointID)
+		if err != nil {
 			fmt.Printf("Error deleting checkpoint: %v\n", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Checkpoint '%s' deleted\n", checkpointID)
+		if refs == nil {
+			fmt.Printf("Checkpoint '%s' deleted\n", checkpointID)
+			break
+		}
+		fmt.Printf("Checkpoint '%s' marked as deleted; its files are removed once nothing uses them\n", checkpointID)
+		fmt.Printf("  in use by %s\n", refs)
 
 	case "snapshot":
 		park := false

@@ -32,7 +32,7 @@ func (m *Manager) Cleanup() error {
 	}
 	if forks, err := m.ListForks(); err == nil {
 		for _, f := range forks {
-			if err := m.DestroyFork(f.ID); err != nil {
+			if err := m.destroyFork(f.ID); err != nil {
 				fmt.Printf("Warning: Failed to destroy fork %s: %v\n", f.ID, err)
 			}
 		}
@@ -42,6 +42,7 @@ func (m *Manager) Cleanup() error {
 	unmountAll(sessionMounts(m.baseDir))
 
 	if PreserveSessionOnCleanup {
+		m.reclaimOrWarn()
 		m.preserveTmpfsImages()
 		fmt.Printf("Preserving session directory and session info for %s\n", m.sessionID)
 		return nil
@@ -58,7 +59,8 @@ func (m *Manager) Cleanup() error {
 // artifact on disk: running forks are destroyed (their processes killed and
 // their un-snapshotted divergence discarded — checkpoints are the only
 // durable state; snapshot first to keep a fork's latest state), stragglers
-// and mounts are swept, and pending tmpfs images are flushed to disk so the
+// and mounts are swept, deleted checkpoints that only those forks used are
+// removed, and pending tmpfs images are flushed to disk so the
 // checkpoint DAG survives a reboot. The session stays registered; any
 // checkpoint can be forked again later.
 func (m *Manager) Suspend() error {
@@ -68,7 +70,7 @@ func (m *Manager) Suspend() error {
 		for _, f := range forks {
 			switch f.Status {
 			case ForkStatusRunning, ForkStatusStarting, ForkStatusSnapshot:
-				if err := m.DestroyFork(f.ID); err != nil {
+				if err := m.destroyFork(f.ID); err != nil {
 					fmt.Printf("Warning: failed to destroy fork %s: %v\n", f.ID, err)
 				}
 			}
@@ -77,6 +79,7 @@ func (m *Manager) Suspend() error {
 	m.killStragglers()
 	m.sweepSessionNetwork()
 	unmountAll(sessionMounts(m.baseDir))
+	m.reclaimOrWarn()
 
 	m.preserveTmpfsImages()
 
@@ -109,6 +112,7 @@ func (m *Manager) CleanupForce() error {
 	unmountAll(sessionMounts(m.baseDir))
 
 	if PreserveSessionOnCleanup {
+		m.reclaimOrWarn()
 		m.preserveTmpfsImages()
 		fmt.Printf("Preserving session directory and session info for %s\n", m.sessionID)
 		return nil

@@ -422,8 +422,8 @@ func (m *Manager) LoadBlameChain(ckptID string) (*BlameChain, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read metadata for checkpoint %s: %w", ckptID, err)
 	}
-	if metadata.Status != CheckpointStatusReady {
-		return nil, fmt.Errorf("checkpoint %s is not ready (status: %s)", ckptID, metadata.Status)
+	if err := metadata.requireReady(ckptID); err != nil {
+		return nil, err
 	}
 	return &BlameChain{
 		m:            m,

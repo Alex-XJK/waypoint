@@ -320,6 +320,16 @@ func (m *Manager) trashDir() string {
 	return filepath.Join(m.baseDir, "trash")
 }
 
+// deletedDir holds one empty file per checkpoint marked as deleted, so that a
+// session without any is recognized without reading its metadata.
+func (m *Manager) deletedDir() string {
+	return filepath.Join(m.baseDir, "deleted")
+}
+
+func (m *Manager) deletedMarkerPath(checkpointID string) string {
+	return filepath.Join(m.deletedDir(), checkpointID)
+}
+
 func (m *Manager) sessionLockPath() string {
 	return filepath.Join(m.baseDir, "locks", "session.lock")
 }

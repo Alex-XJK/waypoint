@@ -129,9 +129,11 @@ waypoint version
 
 `checkpoint` snapshots `main`; `snapshot` selects a fork. `main` cannot be parked.
 `destroy` removes a selected fork; session teardown uses `suspend` or `cleanup`.
-`delete` removes a checkpoint only when no other checkpoint and no fork record
-lists it in `LayerIDs`; it removes the checkpoint's layer and memory images
-together, and the ID can be used again.
+`delete` sets a checkpoint's status to `deleted` and removes its layer and memory
+images together once nothing uses it: no fork record and no checkpoint that is not
+itself deleted lists it in `LayerIDs`. Until then `list` shows it as `deleted`, and
+`fork`, `diff`, and `blame` refuse it. `delete`, `destroy`, `suspend`, and `diff`
+remove what became unused when they end; afterwards the ID can be used again.
 `suspend` ends the session's live forks while retaining checkpoint history; it does
 not snapshot unsaved fork edits. Names beginning `__waypoint_` are internal re-exec
 entry points.
@@ -245,9 +247,10 @@ Choose validation for the affected behavior:
   each kind of change on main's chain and on a fork's, several paths, binary and
   large files with the peak memory, and argument errors).
 - For changes to `delete` or to what references a checkpoint, also run
-  `sudo ./scripts/test-delete.sh` (refusal while a checkpoint or fork uses it,
-  removal and reuse of the ID, a fork or destroy and a delete of one checkpoint
-  at once, images still on tmpfs, and a chain next to a deleted branch), and
+  `sudo ./scripts/test-delete.sh` (removal and reuse of the ID, marking while a
+  checkpoint or fork uses it, removal with the last user, a fork or destroy and
+  a delete of one checkpoint at once, a delete during a diff, images still on
+  tmpfs, and a chain through a deleted checkpoint), and
   once with `WAYPOINT_INCREMENTAL_DUMPS=1` on a host with our CRIU.
 - `sudo ./scripts/test-search-workflow.sh` adds an offline Dockerfile build, file
   transfer, concurrent branching, recursive snapshots/backtracking, export, and
@@ -308,5 +311,6 @@ Notes on changes since the last release, to fold into the public documents at th
 next one.
 
 - New `delete <session> <checkpoint-id>` (`pkg/waypoint/delete.go`): removes a
-  checkpoint that nothing references and refuses one that is referenced.
-  Marking a referenced checkpoint and reclaiming it later is not done yet.
+  checkpoint, or marks it `deleted` while something uses it and removes it later.
+  `list` and its JSON output therefore have a new checkpoint status, `deleted`;
+  a caller that picks checkpoints to fork from has to skip it.

@@ -707,11 +707,11 @@ func newDiffFS(m *Manager, overlayDir, leftCkptID, rightCkptID string) (*DiffFS,
 	if err != nil {
 		return nil, fmt.Errorf("failed to read metadata for checkpoint %s: %w", rightCkptID, err)
 	}
-	if leftMetadata.Status != CheckpointStatusReady {
-		return nil, fmt.Errorf("checkpoint %s is not ready (status: %s)", leftCkptID, leftMetadata.Status)
+	if err := leftMetadata.requireReady(leftCkptID); err != nil {
+		return nil, err
 	}
-	if rightMetadata.Status != CheckpointStatusReady {
-		return nil, fmt.Errorf("checkpoint %s is not ready (status: %s)", rightCkptID, rightMetadata.Status)
+	if err := rightMetadata.requireReady(rightCkptID); err != nil {
+		return nil, err
 	}
 	leftLowerIDs := append([]string(nil), leftMetadata.LayerIDs...)
 	rightLowerIDs := append([]string(nil), rightMetadata.LayerIDs...)
@@ -740,10 +740,10 @@ const (
 	diffRightMount = "right_mount"
 )
 
-// lockDiffWorkspace opens a workspace dir and takes an exclusive flock on it
-// without waiting. busy reports that a running diff holds the lock; the
-// returned file is then open but not locked.
-func lockDiffWorkspace(dir string) (f *os.File, busy bool, err error) {
+// tryLockDir opens a directory and takes an exclusive flock on it without
+// waiting. busy reports that another process holds the lock; the returned file
+// is then open but not locked. A running diff holds the lock of its workspace.
+func tryLockDir(dir string) (f *os.File, busy bool, err error) {
 	f, err = os.Open(dir)
 	if err != nil {
 		return nil, false, err
@@ -800,13 +800,18 @@ func (m *Manager) claimDiffWorkspace(ckptIDFirst, ckptIDSecond, resultPath, work
 	cachedData, err := os.ReadFile(resultPath)
 	if err == nil && json.Valid(cachedData) {
 		// case 1: already have cached result
+		for _, id := range []string{ckptIDFirst, ckptIDSecond} {
+			if m.isDeleted(id) {
+				return nil, nil, nil, fmt.Errorf("checkpoint %s is deleted", id)
+			}
+		}
 		return nil, cachedData, nil, nil
 	} else if err != nil && !os.IsNotExist(err) {
 		return nil, nil, nil, fmt.Errorf("read cached diff result: %w", err)
 	}
 	// A result that is not complete JSON is computed again and overwritten.
 
-	lock, busy, err := lockDiffWorkspace(workspaceDir)
+	lock, busy, err := tryLockDir(workspaceDir)
 	if err == nil {
 		if busy {
 			// case 2: a diff on this target is running
@@ -833,7 +838,7 @@ func (m *Manager) claimDiffWorkspace(ckptIDFirst, ckptIDSecond, resultPath, work
 	if err := os.Mkdir(workspaceDir, 0o700); err != nil {
 		return nil, nil, nil, fmt.Errorf("mkdir %s failed: %w", workspaceDir, err)
 	}
-	d.lock, busy, err = lockDiffWorkspace(workspaceDir)
+	d.lock, busy, err = tryLockDir(workspaceDir)
 	if err == nil && busy {
 		d.lock.Close()
 		err = fmt.Errorf("new diff workspace %s is locked", workspaceDir)
@@ -1146,8 +1151,8 @@ func (m *Manager) PrintDiff(ckptIDFirst, ckptIDSecond, targetDir string) error {
 		if err != nil {
 			return fmt.Errorf("failed to read metadata for checkpoint %s: %w", ckptIDFirst, err)
 		}
-		if metadata.Status != CheckpointStatusReady {
-			return fmt.Errorf("checkpoint %s is not ready (status: %s)", ckptIDFirst, metadata.Status)
+		if err := metadata.requireReady(ckptIDFirst); err != nil {
+			return err
 		}
 		result := DiffResult{
 			From: ckptIDFirst,
@@ -1181,7 +1186,10 @@ func (m *Manager) PrintDiff(ckptIDFirst, ckptIDSecond, targetDir string) error {
 		return nil
 	}
 
-	defer d.close()
+	defer func() {
+		d.close()
+		m.reclaimOrWarn() // a checkpoint deleted during the diff
+	}()
 
 	// The filesystem and process diffs share nothing and run concurrently.
 	detectedProc := make([]DiffProcRecord, 0)

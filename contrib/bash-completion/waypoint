@@ -98,7 +98,7 @@ _waypoint_complete_list_output()
     local current="$1"
     local expected_header="$2"
     local session="${3:-}"
-    local running_only="${4:-}"
+    local status_filter="${4:-}"
     local omit_main="${5:-}"
     local output
     local -a args=()
@@ -132,11 +132,12 @@ _waypoint_complete_list_output()
         case "$section" in
             'Checkpoints:')
                 [[ "$candidate" == *' parent='*' status='*' layers='* ]] || continue
+                [[ "$status_filter" != undeleted || "$candidate" != *' status=deleted '* ]] || continue
                 candidate="${candidate%% *}"
                 ;;
             'Live forks:')
                 [[ "$candidate" == *' checkpoint='*' status='*' pid='*' socket='* ]] || continue
-                [[ "$running_only" != running || "$candidate" == *' status=running '* ]] || continue
+                [[ "$status_filter" != running || "$candidate" == *' status=running '* ]] || continue
                 candidate="${candidate%% *}"
                 [[ "$omit_main" != park || "$candidate" != main ]] || continue
                 ;;
@@ -155,7 +156,7 @@ _waypoint_complete_sessions()
 _waypoint_complete_checkpoints()
 {
     [[ -n "$2" ]] || return 0
-    _waypoint_complete_list_output "$1" 'Checkpoints:' "$2"
+    _waypoint_complete_list_output "$1" 'Checkpoints:' "$2" "${3:-}"
 }
 
 _waypoint_complete_forks()
@@ -306,7 +307,9 @@ _waypoint()
     case "$command" in
         fork|info|delete)
             if (( cword == 3 )); then
-                _waypoint_complete_checkpoints "$cur" "${words[2]}"
+                local usable=""
+                [[ "$command" != fork ]] || usable=undeleted
+                _waypoint_complete_checkpoints "$cur" "${words[2]}" "$usable"
             elif [[ "$command" == fork ]] && (( cword >= 4 )); then
                 local i named=0 count=1
                 for (( i=4; i<cword; i++ )); do
@@ -349,7 +352,7 @@ _waypoint()
             ;;
         diff)
             if (( cword == 3 || cword == 4 )); then
-                _waypoint_complete_checkpoints "$cur" "${words[2]}"
+                _waypoint_complete_checkpoints "$cur" "${words[2]}" undeleted
             elif (( cword == 5 )); then
                 _waypoint_complete_words "$cur" --dir
             fi
@@ -358,7 +361,7 @@ _waypoint()
             # <checkpoint-id> <path>... [--paths-from FILE|-]; the paths
             # are inside the checkpoint, so they are not completed.
             if (( cword == 3 )); then
-                _waypoint_complete_checkpoints "$cur" "${words[2]}"
+                _waypoint_complete_checkpoints "$cur" "${words[2]}" undeleted
             elif (( cword > 4 )) && [[ "${words[cword-1]}" == --paths-from ]]; then
                 _waypoint_complete_paths "$cur"
             elif (( cword > 4 )); then

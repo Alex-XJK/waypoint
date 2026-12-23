@@ -2,12 +2,13 @@
 # Runtime test of `waypoint delete` on a busybox rootfs.
 #
 # Builds a small checkpoint tree and checks that delete removes a checkpoint
-# nothing references (its directory, metadata and stored diffs) and frees its
-# ID, and that it refuses a checkpoint another checkpoint or a fork record
-# lists, until destroy removes the fork. Section 4 runs a fork or a destroy
-# and a delete of the same checkpoint at once; section 5 deletes checkpoints
-# whose images are still on tmpfs and parks the same ID again; section 6
-# deletes a branch next to a chain that still has to restore.
+# nothing uses (its directory, metadata and stored diffs) and frees its ID, and
+# that it marks one a checkpoint or a fork still uses. A marked checkpoint is
+# refused by fork, diff and blame, and goes with its last user, whether that
+# ends by delete, destroy or suspend. Section 4 runs a fork or a destroy and a
+# delete of the same checkpoint at once; section 5 deletes checkpoints whose
+# images are still on tmpfs and parks the same ID again; section 6 restores a
+# chain through a marked checkpoint.
 #
 # Requires root, criu, a static busybox, and Go unless WAYPOINT_BIN and
 # BASH_INIT_BIN are given. Sessions, registry, tmpfs images and rootfs live in
@@ -56,6 +57,9 @@ base() { echo "$WAYPOINT_SESSIONS_DIR/$SESSION"; }
 gone() { [ ! -e "$(base)/checkpoints/$1" ] && [ ! -e "$(base)/metadata/$1.json" ]; }
 kept() { [ -d "$(base)/checkpoints/$1" ] && [ -f "$(base)/metadata/$1.json" ]; }
 listed() { "$W" list "$SESSION" | grep -qE "^  $1 parent="; }
+marked() { kept "$1" && "$W" list "$SESSION" | grep -qE "^  $1 parent=.* status=deleted "; }
+refused() { ! "$@" >"$WORK/refused.out" 2>&1 && grep -qF "is deleted" "$WORK/refused.out"; }
+no_markers() { [ -z "$(ls -A "$(base)/deleted" 2>/dev/null)" ]; }
 no_trash() { [ -z "$(ls -A "$(base)/trash" 2>/dev/null)" ]; }
 
 # ---------------------------------------------------------------------------
@@ -106,7 +110,7 @@ cp "$(command -v busybox)" "$ROOTFS/bin/busybox"
 for a in sh cat true; do ln -s busybox "$ROOTFS/bin/$a"; done
 
 # ---------------------------------------------------------------------------
-say "1. refusals: A <- B, main runs on B"
+say "1. argument errors: A <- B, main runs on B"
 # ---------------------------------------------------------------------------
 OUTPUT="$("$W" init "$ROOTFS" --shell --quiet)"
 SESSION="${OUTPUT%%,*}"
@@ -116,16 +120,12 @@ wx main 'echo a >/data/a' >/dev/null
 wx main 'echo b >/data/b' >/dev/null
 "$W" checkpoint "$SESSION" B >/dev/null
 
-check "delete A fails" fails del A
-check "the error names B and main" said "checkpoint A is referenced by checkpoints B and forks main"
-check "delete B fails" fails del B
-check "the error names main" said "checkpoint B is referenced by forks main"
-check "A and B are kept" eval 'kept A && kept B'
 check "delete of a missing checkpoint fails" fails del nope
 check "the error says not found" said "checkpoint nope not found"
 check "delete with no checkpoint prints usage" eval '[ "$("$W" delete "$SESSION" 2>&1 || true)" = "Usage: delete <session> <checkpoint-id>" ]'
 check "delete with no checkpoint exits 1" fails eval '"$W" delete "$SESSION" >/dev/null'
 check "delete with an extra argument exits 1" fails eval '"$W" delete "$SESSION" A B >/dev/null'
+check "A and B are kept" eval 'kept A && kept B && ! marked A && ! marked B'
 check "main still runs" eval '[ "$(wx main "cat /data/a /data/b")" = "$(printf "a\nb")" ]'
 
 # ---------------------------------------------------------------------------
@@ -157,23 +157,76 @@ check "diff B P is computed for the new P" eval '"$W" diff "$SESSION" B P | grep
 "$W" destroy "$SESSION" f3 >/dev/null
 
 # ---------------------------------------------------------------------------
-say "3. a live fork keeps its checkpoint until destroy"
+say "3. a checkpoint in use is marked and goes with its last user"
 # ---------------------------------------------------------------------------
 "$W" fork "$SESSION" A --id f4 >/dev/null
+wx f4 'echo c >/data/c' >/dev/null
 "$W" snapshot "$SESSION" f4 C >/dev/null
-check "delete C fails while f4 runs on it" fails del C
-check "the error names f4" said "checkpoint C is referenced by forks f4"
-"$W" destroy "$SESSION" f4 >/dev/null
-check "delete C exits 0 after destroy" del C
-check "C is gone" gone C
+"$W" diff "$SESSION" B C >/dev/null
+check "delete C exits 0 while f4 runs on it" del C
+check "delete C says it is marked" said "Checkpoint 'C' marked as deleted"
+check "delete C names f4" said "in use by forks f4"
+check "C stays, listed with status=deleted" marked C
+check "list --json shows C as deleted" eval '"$W" list "$SESSION" --json | tr -d " \n" | grep -q "\"id\":\"C\"[^{}]*\"status\":\"deleted\""'
+check "fork from C is refused" refused "$W" fork "$SESSION" C --id f9
+check "no record is left for that fork" [ ! -e "$(base)/forks/f9" ]
+check "diff B C is refused, although its result is stored" refused "$W" diff "$SESSION" B C
+check "blame at C is refused" refused "$W" blame "$SESSION" C /data/c
+check "C cannot be taken as a new ID yet" fails eval '"$W" snapshot "$SESSION" f4 C >/dev/null'
+check "f4 still runs" eval '[ "$(wx f4 "cat /data/c")" = c ]'
+
+wx f4 'echo d >/data/d' >/dev/null
+check "f4 can be snapshotted on top of C" "$W" snapshot "$SESSION" f4 D
+check "delete D exits 0 while f4 runs on it" del D
+"$W" snapshot "$SESSION" f4 E --park >/dev/null
+check "C and D stay after f4 is parked as E" eval 'marked C && marked D'
+check "blame at E still names C" eval '"$W" blame "$SESSION" E /data/c | grep -q "\"C\""'
+"$W" fork "$SESSION" E --id f5 >/dev/null
+check "a fork of E sees the files of C and D" eval '[ "$(wx f5 "cat /data/c /data/d")" = "$(printf "c\nd")" ]'
+check "delete E is marked: f5 runs on it" del E
+check "delete E names f5 only" said "in use by forks f5"
+"$W" destroy "$SESSION" f5 >/dev/null
+check "destroy f5 removes E, D and C" eval 'gone E && gone D && gone C'
 check "delete P exits 0" del P
-check "delete A still fails" fails del A
-check "the error names only B and main" said "checkpoint A is referenced by checkpoints B and forks main"
+check "no marker and no trash is left" eval 'no_markers && no_trash'
+check "A and B are kept" eval 'kept A && kept B'
+
+# The same through the last child's delete.
+"$W" fork "$SESSION" A --id f6 >/dev/null
+"$W" snapshot "$SESSION" f6 G1 >/dev/null
+"$W" snapshot "$SESSION" f6 G2 >/dev/null
+"$W" snapshot "$SESSION" f6 G3 --park >/dev/null
+check "delete G1 and G2 mark them" eval 'del G1 && said "in use by checkpoints G2, G3" && del G2 && said "in use by checkpoints G3" && marked G1 && marked G2'
+check "delete G3 removes all three" eval 'del G3 && said "Checkpoint '"'G3'"' deleted" && gone G1 && gone G2 && gone G3'
+
+# A diff that is still running: comparing two sparse files takes a while.
+"$W" fork "$SESSION" A --id f7 >/dev/null
+wx f7 'busybox truncate -s 8G /data/big' >/dev/null
+"$W" snapshot "$SESSION" f7 D1 >/dev/null
+wx f7 'busybox rm /data/big; busybox truncate -s 8G /data/big' >/dev/null
+"$W" snapshot "$SESSION" f7 D2 --park >/dev/null
+"$W" diff "$SESSION" D1 D2 >"$WORK/diff.out" 2>"$WORK/diff.err" & XP=$!
+for _ in $(seq 200); do
+  compgen -G "$(base)/diffs/D1-D2-*/temp-*/right_mount/data" >/dev/null && break
+  sleep 0.01
+done
+check "delete D1 marks it: D2 uses it" eval 'del D1 && said "in use by checkpoints D2"'
+check "delete D2 is marked while diff D1 D2 runs" eval 'del D2 && said "in use by a running diff"'
+check "the diff is still running, and D1 and D2 stay" eval 'kill -0 $XP && marked D1 && marked D2'
+check "the diff succeeds" wait "$XP"
+check "its result is complete" eval 'tr -d " \n" <"$WORK/diff.out" | grep -q "\"from\":\"D1\",\"to\":\"D2\".*}$" && [ ! -s "$WORK/diff.err" ]'
+check "the end of the diff removes D1 and D2" eval 'gone D1 && gone D2'
+
+# What a removal that was killed leaves in trash/ goes with any later call.
+mkdir -p "$(base)/trash/left/X/checkpoint/upper"
+"$W" fork "$SESSION" A --id f8 >/dev/null
+"$W" destroy "$SESSION" f8 >/dev/null
+check "destroy clears old trash" no_trash
 
 # ---------------------------------------------------------------------------
 say "4. fork and delete of the same checkpoint at once"
 # ---------------------------------------------------------------------------
-RACES=8; BOTH=0; NEITHER=0
+RACES=8; WRONG=0
 for i in $(seq 1 "$RACES"); do
   "$W" fork "$SESSION" A --id "r$i" >/dev/null
   "$W" snapshot "$SESSION" "r$i" "R$i" --park >/dev/null
@@ -182,36 +235,33 @@ for i in $(seq 1 "$RACES"); do
   frc=0; drc=0
   wait "$FP" || frc=$?
   wait "$DP" || drc=$?
-  if [ "$frc" -eq 0 ] && [ "$drc" -eq 0 ]; then BOTH=$((BOTH+1)); fi
-  if [ "$frc" -ne 0 ] && [ "$drc" -ne 0 ]; then NEITHER=$((NEITHER+1)); fi
+  [ "$drc" -eq 0 ] || WRONG=$((WRONG+1))
   if [ "$frc" -eq 0 ]; then
-    kept "R$i" || BOTH=$((BOTH+1))
+    marked "R$i" && wx "g$i" true || WRONG=$((WRONG+1))
     "$W" destroy "$SESSION" "g$i" >/dev/null
-    "$W" delete "$SESSION" "R$i" >/dev/null
-  else
-    [ ! -e "$(base)/forks/g$i" ] || NEITHER=$((NEITHER+1))
   fi
-  printf '   race %d: fork %s, delete %s %s\n' "$i" "$frc" "$drc" "$(cat "$WORK/fork$i.out" | head -1 | cut -c1-80)"
+  gone "R$i" && [ ! -e "$(base)/forks/g$i" ] || WRONG=$((WRONG+1))
+  printf '   race %d: fork %s, delete %s %s\n' "$i" "$frc" "$drc" "$(head -1 "$WORK/fork$i.out" | cut -c1-80)"
 done
-check "never both a fork and a delete of one checkpoint" [ "$BOTH" -eq 0 ]
-check "one of the two always succeeds" [ "$NEITHER" -eq 0 ]
-check "the race checkpoints are all gone" eval '! ls "$(base)/checkpoints" | grep -q "^R"'
+check "delete succeeds, and a fork that won keeps the checkpoint until destroy" [ "$WRONG" -eq 0 ]
 
-LATE=0
-for i in 1 2 3 4; do
+WRONG=0
+for i in $(seq 1 "$RACES"); do
   "$W" fork "$SESSION" A --id "h$i" >/dev/null
   "$W" snapshot "$SESSION" "h$i" "H$i" >/dev/null
-  "$W" destroy "$SESSION" "h$i" >/dev/null & XP=$!
-  "$W" delete "$SESSION" "H$i" >/dev/null 2>&1 & DP=$!
+  # Odd rounds give the destroy a head start, even rounds the delete.
+  if (( i % 2 )); then XWAIT=0; DWAIT="0.0$i"; else XWAIT="0.00$i"; DWAIT=0; fi
+  { sleep "$XWAIT"; "$W" destroy "$SESSION" "h$i"; } >/dev/null 2>"$WORK/destroy$i.err" & XP=$!
+  { sleep "$DWAIT"; "$W" delete "$SESSION" "H$i"; } >"$WORK/del$i.out" 2>&1 & DP=$!
   xrc=0; drc=0
   wait "$XP" || xrc=$?
   wait "$DP" || drc=$?
-  [ "$xrc" -eq 0 ] || LATE=$((LATE+100))
-  if [ "$drc" -ne 0 ]; then "$W" delete "$SESSION" "H$i" >/dev/null || LATE=$((LATE+1)); fi
-  gone "H$i" && [ ! -e "$(base)/forks/h$i" ] || LATE=$((LATE+1))
-  printf '   race %d: destroy %s, delete %s\n' "$i" "$xrc" "$drc"
+  [ "$xrc" -eq 0 ] && [ "$drc" -eq 0 ] && [ ! -s "$WORK/destroy$i.err" ] || WRONG=$((WRONG+1))
+  gone "H$i" && [ ! -e "$(base)/forks/h$i" ] || WRONG=$((WRONG+1))
+  printf '   race %d: destroy %s, delete %s: %s\n' "$i" "$xrc" "$drc" "$(head -1 "$WORK/del$i.out" | cut -c1-60)"
 done
-check "destroy and delete at once: destroy succeeds and the checkpoint goes" [ "$LATE" -eq 0 ]
+check "destroy and delete at once: both succeed and the checkpoint goes" [ "$WRONG" -eq 0 ]
+check "no marker and no trash is left" eval 'no_markers && no_trash'
 
 # ---------------------------------------------------------------------------
 say "5. images still on tmpfs (WAYPOINT_TMPFS_IMAGES=1)"
@@ -252,27 +302,56 @@ check "the new T3's flushed images are complete" [ -n "$(ls "$(base)/checkpoints
 check "a fork of the new T3 sees the new T3's files" eval '[ "$(wx t5 "cat /data/t")" = new ]'
 "$W" destroy "$SESSION" t5 >/dev/null
 check "delete T3 exits 0" del T3
+
+# Marked while its flush may still be running, removed by destroy.
+"$W" fork "$SESSION" A --id t6 >/dev/null
+WAYPOINT_TMPFS_IMAGES=1 "$W" snapshot "$SESSION" t6 T4 >/dev/null
+check "delete T4 marks it" eval 'del T4 && marked T4'
+"$W" destroy "$SESSION" t6 >/dev/null
+check "destroy removes T4" gone T4
+check "T4's tmpfs images are gone" [ ! -e "$SHM/$SESSION/T4" ]
 check "the trash is empty" no_trash
 
 # ---------------------------------------------------------------------------
-say "6. deleting a branch next to a chain"
+say "6. a chain through a marked checkpoint"
 # ---------------------------------------------------------------------------
 "$W" fork "$SESSION" A --id u1 >/dev/null
-wx u1 'echo one >/data/u' >/dev/null
+wx u1 'X=one; echo one >/data/u' >/dev/null
 "$W" snapshot "$SESSION" u1 U1 >/dev/null
-wx u1 'echo two >/data/u' >/dev/null
+wx u1 'Y=two; echo two >/data/u' >/dev/null
 "$W" snapshot "$SESSION" u1 U2 --park >/dev/null
 "$W" fork "$SESSION" A --id v1 >/dev/null
 "$W" snapshot "$SESSION" v1 V1 --park >/dev/null
-check "delete V1 exits 0" del V1
-check "delete U1 fails" fails del U1
-check "the error names U2 only" said "checkpoint U1 is referenced by checkpoints U2"
+check "delete V1 removes it" eval 'del V1 && gone V1'
+check "delete U1 marks it" eval 'del U1 && said "in use by checkpoints U2" && marked U1'
 "$W" fork "$SESSION" U2 --id u3 >/dev/null
-check "a fork of U2 restores and sees U2's files" eval '[ "$(wx u3 "cat /data/u")" = two ]'
-"$W" destroy "$SESSION" u3 >/dev/null
-check "delete U2, then U1, exits 0" eval 'del U2 && del U1'
-check "U1, U2 and V1 are gone" eval 'gone U1 && gone U2 && gone V1'
+check "a fork of U2 has U2's files and shell" eval '[ "$(wx u3 "cat /data/u; echo \$X \$Y")" = "$(printf "two\none two")" ]'
+"$W" snapshot "$SESSION" u3 U3 --park >/dev/null
+check "delete U2 marks it" eval 'del U2 && marked U2'
+"$W" fork "$SESSION" U3 --id u4 >/dev/null
+check "a fork of U3 has the same" eval '[ "$(wx u4 "cat /data/u; echo \$X \$Y")" = "$(printf "two\none two")" ]'
+"$W" destroy "$SESSION" u4 >/dev/null
+check "U1 and U2 stay for U3" eval 'marked U1 && marked U2'
+check "delete U3 removes the chain" eval 'del U3 && gone U1 && gone U2 && gone U3'
 check "the trash is empty" no_trash
+
+# ---------------------------------------------------------------------------
+say "7. suspend removes what only live forks used"
+# ---------------------------------------------------------------------------
+"$W" fork "$SESSION" A --id s1 >/dev/null
+"$W" snapshot "$SESSION" s1 S1 >/dev/null
+"$W" fork "$SESSION" A --id s2 >/dev/null
+"$W" snapshot "$SESSION" s2 S2 --park >/dev/null
+check "delete S1, B and A mark them" eval 'del S1 && del B && said "in use by forks main" && del A && marked S1 && marked B && marked A'
+check "main still runs" eval '[ "$(wx main "cat /data/a /data/b")" = "$(printf "a\nb")" ]'
+"$W" suspend "$SESSION" >/dev/null
+check "suspend removes S1 and B" eval 'gone S1 && gone B'
+check "A stays for S2" eval 'marked A && kept S2'
+"$W" fork "$SESSION" S2 --id s3 >/dev/null
+check "S2 can still be forked" eval '[ "$(wx s3 "cat /data/a")" = a ]'
+"$W" destroy "$SESSION" s3 >/dev/null
+check "delete S2 removes A too" eval 'del S2 && gone S2 && gone A'
+check "no marker and no trash is left" eval 'no_markers && no_trash'
 
 "$W" cleanup "$SESSION" >/dev/null
 SESSION=""

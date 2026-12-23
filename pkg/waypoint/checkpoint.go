@@ -42,7 +42,22 @@ const (
 	CheckpointStatusCreating CheckpointStatus = "creating"
 	CheckpointStatusReady    CheckpointStatus = "ready"
 	CheckpointStatusFailed   CheckpointStatus = "failed"
+	// CheckpointStatusDeleted marks a checkpoint that was deleted while a
+	// fork or another checkpoint still used it; see delete.go.
+	CheckpointStatusDeleted CheckpointStatus = "deleted"
 )
+
+// requireReady returns an error unless the checkpoint is ready.
+func (md *Metadata) requireReady(checkpointID string) error {
+	switch md.Status {
+	case CheckpointStatusReady:
+		return nil
+	case CheckpointStatusDeleted:
+		return fmt.Errorf("checkpoint %s is deleted", checkpointID)
+	default:
+		return fmt.Errorf("checkpoint %s is not ready (status: %s)", checkpointID, md.Status)
+	}
+}
 
 // Checkpoint is a loaded checkpoint: metadata plus resolved paths.
 type Checkpoint struct {
@@ -212,8 +227,11 @@ func (c *CRIUMaterializer) Materialize(ckpt *Checkpoint, spec ForkSpec) (*Fork, 
 		} else if err != nil {
 			return fmt.Errorf("failed to load checkpoint metadata: %w", err)
 		}
-		if metadata.Status == CheckpointStatusCreating {
+		switch metadata.Status {
+		case CheckpointStatusCreating:
 			return fmt.Errorf("checkpoint %s is being created", ckpt.ID)
+		case CheckpointStatusDeleted:
+			return fmt.Errorf("checkpoint %s is deleted", ckpt.ID)
 		}
 		f, err = newForkRecord(m, ckpt.ID, metadata, spec)
 		if err != nil {

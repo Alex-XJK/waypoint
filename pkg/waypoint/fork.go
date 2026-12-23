@@ -189,7 +189,17 @@ func (m *Manager) saveMainFork(pid int, socketPath, canonicalSocket, logPath str
 
 // --- fork lifecycle ---
 
+// DestroyFork ends a fork, discards its unsaved changes, and removes the
+// deleted checkpoints that only it still used.
 func (m *Manager) DestroyFork(forkID string) error {
+	if err := m.destroyFork(forkID); err != nil {
+		return err
+	}
+	m.reclaimOrWarn()
+	return nil
+}
+
+func (m *Manager) destroyFork(forkID string) error {
 	if err := validateForkID(forkID); err != nil {
 		return err
 	}

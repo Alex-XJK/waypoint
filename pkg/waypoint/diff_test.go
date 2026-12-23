@@ -1892,7 +1892,7 @@ func TestClaimDiffWorkspaceReplacesInterruptedRun(t *testing.T) {
 	if _, err := os.Stat(leftover); !os.IsNotExist(err) {
 		t.Fatalf("content of the interrupted workspace survived: err=%v", err)
 	}
-	f, busy, err := lockDiffWorkspace(workspaceDir)
+	f, busy, err := tryLockDir(workspaceDir)
 	if err != nil || !busy {
 		t.Fatalf("new workspace is not locked: busy=%v err=%v", busy, err)
 	}

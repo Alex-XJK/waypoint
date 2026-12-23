@@ -99,7 +99,7 @@ Two binaries, one library:
   - `Materialize` — checkpoint -> new live fork (allocate record under the
     session lock, then restore under the fork lock). The checkpoint's metadata
     is read again under the session lock, so a concurrent `delete` either sees
-    the new fork record or the fork fails with "not found".
+    the new fork record or the fork fails.
   - `snapshotFork` — dump the fork, seal its upper into a checkpoint, rebase the
     fork onto the new checkpoint. With park (`snapshot --park` / `ParkFork`),
     skip the re-restore and release the fork instead: the node survives only as
@@ -107,23 +107,32 @@ Two binaries, one library:
     be parked.
 - `fork.go` — live forks: the `Fork` record (paths, socket, PID, status) and
   its persistence; `newForkRecord` (a fresh fork off a checkpoint),
-  `saveMainFork` (record `main` after `init --shell`), `DestroyFork`; and the
+  `saveMainFork` (record `main` after `init --shell`), `DestroyFork` (which also
+  removes the deleted checkpoints that only this fork used); and the
   client half of the exec protocol (`ExecuteForkCommand` -> `execCommand`: dial
   the fork's socket, send a length-prefixed command, parse the
   `WP2 <status> <code>` response with v1 fallback). Server half lives in
   `cmd/bash-init`.
-- `delete.go` — `DeleteCheckpoint`: remove a checkpoint that no other
-  checkpoint's metadata and no fork record lists in `LayerIDs`, else return a
-  `CheckpointReferencedError` naming them. It takes the checkpoint's flush lock
-  (waiting for a running image flush), then the session lock. Under both it
-  checks the references and that no diff with the checkpoint as one end is
-  running, then removes the leftover workspaces of those diffs, renames the
-  checkpoint directory (under the images lock), the pairs' `diffs/`
-  directories and whatever earlier deletes left in `trash/` into a new
-  directory under `trash/`, removes the tmpfs images, and removes the metadata
-  last; the trash is deleted after the locks are released. A checkpoint still
-  `creating` is refused while the fork that snapshots it is locked; once that
-  lock is free the snapshot has ended and the checkpoint can be deleted.
+- `delete.go` — `DeleteCheckpoint` works in two steps, each under the session
+  lock. `markDeleted` sets the checkpoint's status to `deleted` and adds a file
+  named after it to `deleted/`. `reclaimCheckpoints` then removes every deleted
+  checkpoint that no fork record and no checkpoint with another status lists in
+  `LayerIDs`; `DestroyFork`, `Suspend`, a `Cleanup` that preserves the session,
+  and `PrintDiff` call it at their end as well, since they also drop uses. The
+  uses are computed from the files each time, so a call that is missed or
+  killed only delays the removal. With `deleted/` and `trash/` empty it returns
+  after two directory reads, and it stops reading metadata once every deleted
+  checkpoint is known to be in use. A checkpoint that a running diff reads is
+  kept, with its ancestors. One whose images are being flushed is kept as well,
+  and the call waits for the flush outside the session lock and tries again. To
+  remove a checkpoint, `detachCheckpoint` moves its directory (under the images
+  lock) and the stored diffs of every pair that names it into a new directory
+  under `trash/`, and removes the tmpfs images, the metadata and the marker, in
+  this order; the trash is deleted after the session lock is released. Its
+  owner holds an flock on the directory until then, so a later call can tell
+  what a killed one left there and removes it. A checkpoint still `creating` is
+  refused while the fork that snapshots it is locked; once that lock is free
+  the snapshot has ended and the checkpoint can be deleted.
 - `criu.go` — every criu(8) interaction: `createMemoryCheckpoint` (the
   `criu dump` command, including the `--external mnt[...]:waypoint-work` mapping
   so CRIU treats the overlay as externally managed); and the restore side —
@@ -154,8 +163,8 @@ Two binaries, one library:
   copy the images to `checkpoints/<ckpt>/criu.disk` in the background and
   atomically repoint the symlink; an images `flock` keeps restores and the
   flusher from racing, and a flush `flock` (`locks/flush-<ckpt>.lock`), held
-  for the whole flush, serializes flushes of one checkpoint and keeps
-  `delete` out of them. With the flag off, `criu` is a plain directory.
+  for the whole flush, serializes flushes of one checkpoint and keeps its
+  removal out of them. With the flag off, `criu` is a plain directory.
 - `chain.go` — the full-or-incremental decision (`incremental_dumps` only).
   Every checkpoint carries a `ChainInfo`: its place in its memory-image chain
   (`Sets` image sets back to the chain's `Root`), what its dump cost (from
@@ -196,6 +205,7 @@ Two binaries, one library:
   `stats-dump` / `stats-restore` images.
 - `cleanup.go` — `Suspend` (end all live forks and sweep processes/mounts
   while keeping the checkpoint DAG on disk and the session registered;
+  deleted checkpoints that only those forks used are removed;
   pending tmpfs images are flushed to durable disk first, as they are for
   preserve-mode cleanup) plus the three `Cleanup*` variants (graceful,
   forced, interactive) and their machinery: identity-checked kills (pidfd + `/proc` start time, so
@@ -239,7 +249,7 @@ Two binaries, one library:
   an origin, so older versions that no surviving line comes from are not read.
   A version with a NUL byte in its first 8000 bytes or larger than 512 MiB is
   binary and is not read into memory; a text version is read whole. A layer
-  whose `upper/` is gone, because its checkpoint was deleted during the walk,
+  whose `upper/` is gone, because its checkpoint was removed during the walk,
   is an error. `BlameBatch` blames several paths in parallel and emits each result once it
   and the ones before it are ready. `blameDiffBudgetBytes` bounds the text that
   the walks of one command hold at once, and a file too large for the bound is
@@ -284,13 +294,15 @@ Two binaries, one library:
     temp/                   currently unused
     restore.log restore.pid
     pasta.log               pasta's startup output (private network mode)
-  trash/<ckpt>-<rand>/      a deleted checkpoint's directory and stored diffs,
-                              removed by delete once it releases the session
-                              lock
+  deleted/<ckpt>            one empty file per checkpoint marked as deleted
+                              and not yet removed
+  trash/<rand>/<ckpt>/      a removed checkpoint's directory and stored diffs,
+                              deleted once the session lock is released
   locks/
     session.lock            session-wide flock
     fork-<fork>.lock        stable per-fork flock
-    flush-<ckpt>.lock       held by an image flush and by delete
+    flush-<ckpt>.lock       held by an image flush and by the removal of the
+                              checkpoint
 
 /tmp/waypoint-sessions/.chain-costs.json     incremental_dumps only: the host's
                                              dump and restore times per page,
@@ -455,23 +467,32 @@ The node survives purely as data. `fork S C --id f2` later revives it —
 which is just step 3, so the revived fork gets a new private upper on chain
 `[A,B,C]`. (`main` can't be parked; the session needs one live fork.)
 
-### Step 6 — `delete S C`: remove a node nothing uses
+### Step 6 — `delete S B`, then `delete S C`
 
-C was parked, so no fork runs on it, and no checkpoint has C in its
-`LayerIDs`. Under C's flush lock and the session lock:
+C has B in its `LayerIDs`, so `delete S B` only marks B:
 
 ```
-1. rename trash/<leftovers>/    ─►  trash/C-<rand>/old-<name>   (earlier deletes that were killed)
-2. rename diffs/<pairs with C>/ ─►  trash/C-<rand>/diff-<n>
-3. rename checkpoints/C/   ─────►  trash/C-<rand>/checkpoint
-4. rm -rf the tmpfs images of C    (tmpfs_images only)
-5. rm metadata/C.json              ◄ last: a delete stopped half-way can run again
+├── metadata/    A.json  B.json  C.json      (B: Status=deleted)
+├── checkpoints/ A/      B/      C/          ◄ B's layer and images still serve C
+└── deleted/     B
 ```
 
-and `rm -rf trash/C-<rand>/` after the locks are released. The ID `C` is free
-again. Now nothing lists B either, so `delete S B` succeeds next, while
-`delete S A` is refused as long as `main` runs on `[A]`: the checkpoint a fork
-runs on is always referenced, and `destroy` is what drops a fork's references.
+`fork`, `diff` and `blame` now refuse B, while forks of C work as before and
+`blame` at C still names B. C was parked, so no fork runs on it and no
+checkpoint lists it: `delete S C` marks C and finds that neither C nor B is
+used any more. Descendants first, for C and then for B:
+
+```
+1. rename diffs/<pairs with C>/ ─►  trash/<rand>/C/diff-<n>
+2. rename checkpoints/C/   ─────►  trash/<rand>/C/checkpoint
+3. rm -rf the tmpfs images of C    (tmpfs_images only)
+4. rm metadata/C.json, deleted/C   ◄ last: a removal stopped half-way is repeated
+```
+
+and `rm -rf trash/<rand>/` after the session lock is released. The IDs `B` and
+`C` are free again. `delete S A` would only mark A as long as `main` runs on
+`[A]`: the checkpoint a fork runs on is always in use, until `destroy` or
+`suspend` ends the fork and removes the checkpoint with it.
 
 ### Invariants worth internalizing
 
@@ -480,8 +501,8 @@ runs on is always referenced, and `destroy` is what drops a fork's references.
   overlay mounts. Deleting a checkpoint that others chain on would corrupt
   every descendant — and, with `incremental_dumps`, every memory image that
   references its `criu/` as a parent — which is why nodes are immutable DAG
-  entries, and why `delete` removes a checkpoint only once no other
-  checkpoint and no fork record lists it in `LayerIDs`. Every image chain
+  entries, and why a deleted checkpoint is removed only once no fork record
+  and no checkpoint that stays lists it in `LayerIDs`. Every image chain
   follows the parent edges, so that one test covers the layer and the images,
   which are removed together.
 - **A fork's cost is its delta.** `forks/<id>/upper` is created empty on every

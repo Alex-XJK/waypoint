@@ -73,6 +73,7 @@ elif [[ $2 == demo-session ]]; then
 Checkpoints:
   c-alpha parent= status=ready layers=c-alpha
   c.beta parent=c-alpha status=ready layers=c-alpha,c.beta
+  gone-1 parent=c-alpha status=deleted layers=c-alpha,gone-1
 Live forks:
   main checkpoint=c-alpha status=running pid=123 socket=/tmp/main.sock
   worker-1 checkpoint=c.beta status=running pid=124 socket=/tmp/worker.sock
@@ -205,9 +206,11 @@ PATH=$saved_path
 complete_line 'waypoint fork "demo-session" c' waypoint fork '"demo-session"' c
 exactly c-alpha c.beta
 
-for command in fork info delete; do
+complete_words waypoint fork demo-session ''
+exactly c-alpha c.beta # a deleted checkpoint cannot be forked
+for command in info delete; do
     complete_words waypoint "$command" demo-session ''
-    exactly c-alpha c.beta
+    exactly c-alpha c.beta gone-1
 done
 complete_words waypoint diff demo-session c-alpha ''
 exactly c-alpha c.beta
