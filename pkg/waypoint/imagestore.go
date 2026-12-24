@@ -10,7 +10,8 @@ package waypoint
 // checkpoints/<ckpt>/criu.disk — atomically repointed there, and the tmpfs
 // copy is deleted to give the RAM back. The repoint+delete is guarded by a
 // per-checkpoint flock that concurrent restores hold shared, so images can
-// never disappear under a running `criu restore`.
+// never disappear under a running `criu restore`. A second flock, held for
+// the whole flush, keeps flushes of one checkpoint and a delete of it apart.
 //
 // Crash behavior: if the flusher dies the symlink keeps pointing at tmpfs
 // and everything still works (until reboot); `cleanup` removes the session's
@@ -18,8 +19,10 @@ package waypoint
 // dump-end -> flush-end.
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,6 +94,23 @@ func lockImages(ckptDir string, exclusive bool) (func(), error) {
 	}, nil
 }
 
+// lockFlush takes the flock at path without creating its directory; the
+// returned func releases it.
+func lockFlush(path string) (func(), error) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() {
+		_ = unix.Flock(int(f.Fd()), unix.LOCK_UN)
+		f.Close()
+	}, nil
+}
+
 // spawnImageFlusher starts the detached flush helper for a checkpoint. Each
 // CLI command is a short-lived process, so "async" means a re-exec that
 // outlives us (same pattern as the restore helper). Best-effort: on failure
@@ -138,6 +158,15 @@ func (m *Manager) FlushCheckpointImages(checkpointID string) error {
 	if err := validateCheckpointID(checkpointID); err != nil {
 		return err
 	}
+	// Held for the whole flush, so a delete never runs in the middle of one.
+	unlockFlush, err := lockFlush(m.flushLockPath(checkpointID))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // the session is gone
+	} else if err != nil {
+		return fmt.Errorf("flush lock: %w", err)
+	}
+	defer unlockFlush()
+
 	ckptDir := m.checkpointDir(checkpointID)
 	criuLink := m.checkpointCriuDir(checkpointID)
 

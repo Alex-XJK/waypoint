@@ -122,6 +122,7 @@ func main() {
 		fmt.Println("  fork <session> <checkpoint-id> [--id ID] [--n K] - Materialize live fork(s)")
 		fmt.Println("  snapshot <session> <fork-id> <checkpoint-id> [--park] - Snapshot a live fork (--park: don't resume it)")
 		fmt.Println("  destroy <session> <fork-id>                  - Destroy a live fork")
+		fmt.Println("  delete <session> <checkpoint-id>             - Delete a checkpoint that no checkpoint or fork uses")
 		fmt.Println()
 		fmt.Println("Fork access commands:")
 		fmt.Println("  exec <session> <fork-id> -- '<command>'      - Run one bash command line in a fork")
@@ -374,6 +375,25 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Printf("Fork '%s' destroyed successfully\n", forkID)
+
+	case "delete":
+		if len(os.Args) != 4 {
+			fmt.Println("Usage: delete <session> <checkpoint-id>")
+			os.Exit(1)
+		}
+		sessionID := os.Args[2]
+		checkpointID := os.Args[3]
+
+		manager, err := waypoint.LoadManager(sessionID)
+		if err != nil {
+			fmt.Printf("Error loading session: %v\n", err)
+			os.Exit(1)
+		}
+		if err := manager.DeleteCheckpoint(checkpointID); err != nil {
+			fmt.Printf("Error deleting checkpoint: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Checkpoint '%s' deleted\n", checkpointID)
 
 	case "snapshot":
 		park := false

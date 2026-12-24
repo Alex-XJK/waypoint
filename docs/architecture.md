@@ -97,7 +97,9 @@ Two binaries, one library:
   `Chain` record) and its JSON persistence, plus the
   `Materializer` interface + `CRIUMaterializer`:
   - `Materialize` — checkpoint -> new live fork (allocate record under the
-    session lock, then restore under the fork lock).
+    session lock, then restore under the fork lock). The checkpoint's metadata
+    is read again under the session lock, so a concurrent `delete` either sees
+    the new fork record or the fork fails with "not found".
   - `snapshotFork` — dump the fork, seal its upper into a checkpoint, rebase the
     fork onto the new checkpoint. With park (`snapshot --park` / `ParkFork`),
     skip the re-restore and release the fork instead: the node survives only as
@@ -110,6 +112,18 @@ Two binaries, one library:
   the fork's socket, send a length-prefixed command, parse the
   `WP2 <status> <code>` response with v1 fallback). Server half lives in
   `cmd/bash-init`.
+- `delete.go` — `DeleteCheckpoint`: remove a checkpoint that no other
+  checkpoint's metadata and no fork record lists in `LayerIDs`, else return a
+  `CheckpointReferencedError` naming them. It takes the checkpoint's flush lock
+  (waiting for a running image flush), then the session lock. Under both it
+  checks the references and that no diff with the checkpoint as one end is
+  running, then removes the leftover workspaces of those diffs, renames the
+  checkpoint directory (under the images lock), the pairs' `diffs/`
+  directories and whatever earlier deletes left in `trash/` into a new
+  directory under `trash/`, removes the tmpfs images, and removes the metadata
+  last; the trash is deleted after the locks are released. A checkpoint still
+  `creating` is refused while the fork that snapshots it is locked; once that
+  lock is free the snapshot has ended and the checkpoint can be deleted.
 - `criu.go` — every criu(8) interaction: `createMemoryCheckpoint` (the
   `criu dump` command, including the `--external mnt[...]:waypoint-work` mapping
   so CRIU treats the overlay as externally managed); and the restore side —
@@ -139,7 +153,9 @@ Two binaries, one library:
   to; `spawnImageFlusher` / `RunImageFlushFromArgs` / `FlushCheckpointImages`
   copy the images to `checkpoints/<ckpt>/criu.disk` in the background and
   atomically repoint the symlink; an images `flock` keeps restores and the
-  flusher from racing. With the flag off, `criu` is a plain directory.
+  flusher from racing, and a flush `flock` (`locks/flush-<ckpt>.lock`), held
+  for the whole flush, serializes flushes of one checkpoint and keeps
+  `delete` out of them. With the flag off, `criu` is a plain directory.
 - `chain.go` — the full-or-incremental decision (`incremental_dumps` only).
   Every checkpoint carries a `ChainInfo`: its place in its memory-image chain
   (`Sets` image sets back to the chain's `Root`), what its dump cost (from
@@ -222,8 +238,9 @@ Two binaries, one library:
   the target version backward with `matchLines` and stops once every line has
   an origin, so older versions that no surviving line comes from are not read.
   A version with a NUL byte in its first 8000 bytes or larger than 512 MiB is
-  binary and is not read into memory; a text version is read whole.
-  `BlameBatch` blames several paths in parallel and emits each result once it
+  binary and is not read into memory; a text version is read whole. A layer
+  whose `upper/` is gone, because its checkpoint was deleted during the walk,
+  is an error. `BlameBatch` blames several paths in parallel and emits each result once it
   and the ones before it are ready. `blameDiffBudgetBytes` bounds the text that
   the walks of one command hold at once, and a file too large for the bound is
   blamed alone.
@@ -267,9 +284,13 @@ Two binaries, one library:
     temp/                   currently unused
     restore.log restore.pid
     pasta.log               pasta's startup output (private network mode)
+  trash/<ckpt>-<rand>/      a deleted checkpoint's directory and stored diffs,
+                              removed by delete once it releases the session
+                              lock
   locks/
     session.lock            session-wide flock
     fork-<fork>.lock        stable per-fork flock
+    flush-<ckpt>.lock       held by an image flush and by delete
 
 /tmp/waypoint-sessions/.chain-costs.json     incremental_dumps only: the host's
                                              dump and restore times per page,
@@ -434,6 +455,24 @@ The node survives purely as data. `fork S C --id f2` later revives it —
 which is just step 3, so the revived fork gets a new private upper on chain
 `[A,B,C]`. (`main` can't be parked; the session needs one live fork.)
 
+### Step 6 — `delete S C`: remove a node nothing uses
+
+C was parked, so no fork runs on it, and no checkpoint has C in its
+`LayerIDs`. Under C's flush lock and the session lock:
+
+```
+1. rename trash/<leftovers>/    ─►  trash/C-<rand>/old-<name>   (earlier deletes that were killed)
+2. rename diffs/<pairs with C>/ ─►  trash/C-<rand>/diff-<n>
+3. rename checkpoints/C/   ─────►  trash/C-<rand>/checkpoint
+4. rm -rf the tmpfs images of C    (tmpfs_images only)
+5. rm metadata/C.json              ◄ last: a delete stopped half-way can run again
+```
+
+and `rm -rf trash/C-<rand>/` after the locks are released. The ID `C` is free
+again. Now nothing lists B either, so `delete S B` succeeds next, while
+`delete S A` is refused as long as `main` runs on `[A]`: the checkpoint a fork
+runs on is always referenced, and `destroy` is what drops a fork's references.
+
 ### Invariants worth internalizing
 
 - **`checkpoints/<id>/upper` is written exactly once** — by the rename that
@@ -441,7 +480,10 @@ which is just step 3, so the revived fork gets a new private upper on chain
   overlay mounts. Deleting a checkpoint that others chain on would corrupt
   every descendant — and, with `incremental_dumps`, every memory image that
   references its `criu/` as a parent — which is why nodes are immutable DAG
-  entries.
+  entries, and why `delete` removes a checkpoint only once no other
+  checkpoint and no fork record lists it in `LayerIDs`. Every image chain
+  follows the parent edges, so that one test covers the layer and the images,
+  which are removed together.
 - **A fork's cost is its delta.** `forks/<id>/upper` is created empty on every
   fork *and* after every snapshot, then receives private runtime writes such as
   the restored socket; history lives in the sealed layers.

@@ -6,7 +6,9 @@ package waypoint
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"time"
@@ -202,8 +204,18 @@ func (c *CRIUMaterializer) Materialize(ckpt *Checkpoint, spec ForkSpec) (*Fork, 
 	// fork lock so long CRIU work never blocks the whole session.
 	var f *Fork
 	if err := m.withSessionLock(func() error {
-		var err error
-		f, err = newForkRecord(m, ckpt.ID, ckpt.Metadata, spec)
+		// A delete may have removed or replaced the checkpoint since it was
+		// loaded.
+		metadata, err := m.loadMetadata(ckpt.ID)
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("checkpoint %s not found", ckpt.ID)
+		} else if err != nil {
+			return fmt.Errorf("failed to load checkpoint metadata: %w", err)
+		}
+		if metadata.Status == CheckpointStatusCreating {
+			return fmt.Errorf("checkpoint %s is being created", ckpt.ID)
+		}
+		f, err = newForkRecord(m, ckpt.ID, metadata, spec)
 		if err != nil {
 			return err
 		}
