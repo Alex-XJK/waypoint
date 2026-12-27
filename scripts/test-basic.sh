@@ -78,14 +78,15 @@ say "Environment checks"
 # `|| true` throughout this script guards pipelines against `set -o pipefail`:
 # without it a grep that matches nothing, or a find over a missing directory,
 # ends the whole run instead of the one assertion it belongs to.
-criu_ver="$(criu --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
-echo "criu: ${criu_ver:-not found}  ($(command -v criu))"
+CRIU="${WAYPOINT_CRIU_BIN:-criu}"
+criu_ver="$("$CRIU" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)"
+echo "criu: ${criu_ver:-not found}  ($(command -v "$CRIU"))"
 major="${criu_ver%%.*}"
 if [ "$(uname -m)" = "aarch64" ] && grep -qwE 'paca|pacg' /proc/cpuinfo; then
   echo "host has ARM64 pointer authentication -> CRIU >= 4.0 is REQUIRED"
   [ "${major:-0}" -ge 4 ] || { echo "FATAL: criu $criu_ver too old; build >= 4.0"; exit 1; }
 fi
-criu check >/dev/null 2>&1 && echo "criu check: ok" || echo "criu check: WARNING (some features unavailable)"
+"$CRIU" check >/dev/null 2>&1 && echo "criu check: ok" || echo "criu check: WARNING (some features unavailable)"
 
 # ---------------------------------------------------------------------------
 say "Build waypoint + bash_init"

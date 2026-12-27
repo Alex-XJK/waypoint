@@ -97,8 +97,10 @@ bench_env() {
   [ -n "$CPU" ] || CPU="$(lscpu 2>/dev/null | awk -F': +' '/^Model name/ { print $2; exit }')"
   GOVERNOR="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
   HOST="$(hostname -f 2>/dev/null || hostname -s)"
-  CRIU_VERSION="$(criu --version | awk '/^Version/ { print $2; exit }')"
-  CRIU_GITID="$(criu --version | awk '/^GitID/ { print $2; exit }')"
+  local criu
+  criu="$(wpinfo criu_bin)"; [ "$criu" != - ] || criu=criu
+  CRIU_VERSION="$("$criu" --version | awk '/^Version/ { print $2; exit }')"
+  CRIU_GITID="$("$criu" --version | awk '/^GitID/ { print $2; exit }')"
   WP_VERSION="$("$W" version | awk '{ print $NF }')"
   WP_COMMIT="$(wpcommit)"
   LOG_LEVEL="$(wpinfo waypoint_log_level)"

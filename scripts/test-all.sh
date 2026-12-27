@@ -57,7 +57,8 @@ fi
 export WAYPOINT_BIN BASH_INIT_BIN
 echo "waypoint:  $WAYPOINT_BIN"
 echo "bash_init: $BASH_INIT_BIN"
-echo "criu:      $(command -v criu || echo 'not found')  $(criu --version 2>/dev/null | head -1)"
+CRIU="${WAYPOINT_CRIU_BIN:-criu}"
+echo "criu:      $(command -v "$CRIU" || echo 'not found')  $("$CRIU" --version 2>/dev/null | head -1)"
 
 # ---------------------------------------------------------------------------
 # Leftover check

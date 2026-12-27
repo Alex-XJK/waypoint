@@ -183,6 +183,7 @@ sockets and valid for OverlayFS mount options. `WAYPOINT_TMPFS_IMAGES`,
 images are not durable until flushed, and incremental dumps chain a checkpoint's
 memory image to its parent's (`chain.go` decides when a full dump starts a new
 chain). `WAYPOINT_LOG_LEVEL` is CRIU's `-v` for every dump and restore (default 2).
+`WAYPOINT_CRIU_BIN` names the criu to run (a command name or an absolute path).
 `WAYPOINT_NETWORK=private` (opt-in, needs pasta) gives each fork of a new session its
 own network namespace; a session keeps the mode it was created with.
 

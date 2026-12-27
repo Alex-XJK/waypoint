@@ -86,6 +86,11 @@ var (
 	// mode it was created with.
 	NetworkMode       = NetworkShared
 	NetworkModeConfig = "default"
+
+	// CriuBin is the criu that Waypoint runs for every dump, restore and
+	// check: a command name looked up in PATH, or an absolute path.
+	CriuBin       = "criu"
+	CriuBinConfig = "default"
 )
 
 // Network modes: forks run in the host network namespace, or each in its own
@@ -97,6 +102,13 @@ const (
 
 func validNetworkMode(mode string) bool {
 	return mode == NetworkShared || mode == NetworkPrivate
+}
+
+// validCriuBin reports whether bin is a command name or an absolute path.
+// The restore helper runs criu from the fork's dir, so a relative path would
+// not name the same file there.
+func validCriuBin(bin string) bool {
+	return bin != "" && (!strings.Contains(bin, "/") || filepath.IsAbs(bin))
 }
 
 type config struct {
@@ -112,6 +124,7 @@ type config struct {
 	PhaseStats               *bool    `json:"phase_stats,omitempty"`
 	LogLevel                 *int     `json:"waypoint_log_level,omitempty"`
 	Network                  string   `json:"network,omitempty"`
+	CriuBin                  string   `json:"criu_bin,omitempty"`
 }
 
 // ConfigValue reports an effective configuration value and where it came from.
@@ -134,6 +147,7 @@ type ConfigInfo struct {
 	PhaseStats               ConfigValue `json:"phase_stats"`
 	LogLevel                 ConfigValue `json:"waypoint_log_level"`
 	Network                  ConfigValue `json:"network"`
+	CriuBin                  ConfigValue `json:"criu_bin"`
 }
 
 // LoadConfigInfo loads custom configuration and returns the effective values.
@@ -184,6 +198,10 @@ func LoadConfigInfo() ConfigInfo {
 		Network: ConfigValue{
 			Value:  NetworkMode,
 			Source: NetworkModeConfig,
+		},
+		CriuBin: ConfigValue{
+			Value:  CriuBin,
+			Source: CriuBinConfig,
 		},
 	}
 }
@@ -362,6 +380,16 @@ func loadConfig() {
 			fmt.Fprintf(os.Stderr, "warning: ignoring invalid WAYPOINT_NETWORK=%q (want %q or %q); using config/default instead\n", v, NetworkShared, NetworkPrivate)
 		}
 	}
+	criuBinEnvSet := false
+	if v := os.Getenv("WAYPOINT_CRIU_BIN"); v != "" {
+		if validCriuBin(v) {
+			CriuBin = v
+			CriuBinConfig = "env:WAYPOINT_CRIU_BIN"
+			criuBinEnvSet = true
+		} else {
+			fmt.Fprintf(os.Stderr, "warning: ignoring invalid WAYPOINT_CRIU_BIN=%q (want a command name or an absolute path); using config/default instead\n", v)
+		}
+	}
 
 	// 2) Config file path determination
 
@@ -479,6 +507,14 @@ func loadConfig() {
 						NetworkModeConfig = configSource
 					} else {
 						fmt.Fprintf(os.Stderr, "warning: ignoring invalid network %q in %s (want %q or %q)\n", cfg.Network, cfgPath, NetworkShared, NetworkPrivate)
+					}
+				}
+				if cfg.CriuBin != "" && !criuBinEnvSet {
+					if validCriuBin(cfg.CriuBin) {
+						CriuBin = cfg.CriuBin
+						CriuBinConfig = configSource
+					} else {
+						fmt.Fprintf(os.Stderr, "warning: ignoring invalid criu_bin %q in %s (want a command name or an absolute path)\n", cfg.CriuBin, cfgPath)
 					}
 				}
 			}

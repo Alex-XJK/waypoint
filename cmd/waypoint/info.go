@@ -72,12 +72,14 @@ func printInfo(args []string) error {
 }
 
 func collectSystemInfo() systemInfoOutput {
+	// criu_bin is known once the config is loaded.
+	config := waypoint.LoadConfigInfo()
 	return systemInfoOutput{
 		Type:    "system",
 		Version: Version,
-		Config:  waypoint.LoadConfigInfo(),
+		Config:  config,
 		Dependencies: dependenciesInfo{
-			CRIU:      inspectCommand("criu", "--version"),
+			CRIU:      inspectCommand(waypoint.CriuBin, "--version"),
 			Buildah:   inspectCommand("buildah", "--version"),
 			Pasta:     inspectCommand("pasta", "--version"),
 			OverlayFS: inspectOverlayFS(),

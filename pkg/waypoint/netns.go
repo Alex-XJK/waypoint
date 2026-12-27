@@ -51,7 +51,7 @@ func (m *Manager) privateNetwork() bool {
 
 // detectNetworkLock returns "nftables" if criu supports it, else "" (iptables).
 func detectNetworkLock() string {
-	if exec.Command("criu", "check", "--feature", "network_lock_nftables").Run() == nil {
+	if exec.Command(CriuBin, "check", "--feature", "network_lock_nftables").Run() == nil {
 		return "nftables"
 	}
 	return ""
