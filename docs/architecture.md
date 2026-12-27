@@ -89,9 +89,11 @@ Two binaries, one library:
   `preserve_session_on_cleanup`, `tmpfs_images` + `tmpfs_images_dir` (see
   `imagestore.go`), `incremental_dumps` (parent-chained CRIU images; off
   while `tmpfs_images` is on) with `full_dump_ratio` and `max_chain_sets`
-  (see `chain.go`), `phase_stats` (see `criustats.go`), and
+  (see `chain.go`), `phase_stats` (see `criustats.go`),
   `waypoint_log_level` (criu's `-v` for every dump and restore, default 2; the
-  restore helper child resolves it again with `loadConfig`).
+  restore helper child resolves it again with `loadConfig`), and `criu_bin`
+  (the criu of every dump, restore and check: a command name or an absolute
+  path, default `criu`).
 - `checkpoint.go` — immutable checkpoints: `Metadata` (checkpoint record:
   `ParentID`, `LayerIDs`, `PID`, `Status`, and with `incremental_dumps` the
   `Chain` record) and its JSON persistence, plus the

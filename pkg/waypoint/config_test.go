@@ -72,6 +72,7 @@ func loadBooleanConfigForTest(t *testing.T, contents string, env map[string]stri
 		"WAYPOINT_MAX_CHAIN_SETS",
 		"WAYPOINT_LOG_LEVEL",
 		"WAYPOINT_NETWORK",
+		"WAYPOINT_CRIU_BIN",
 	} {
 		t.Setenv(key, "")
 	}
@@ -259,6 +260,39 @@ func TestLoadConfigNetworkMode(t *testing.T) {
 			}
 			if NetworkMode != tc.wantMode || NetworkModeConfig != wantSource {
 				t.Fatalf("network mode = %q from %q, want %q from %q", NetworkMode, NetworkModeConfig, tc.wantMode, wantSource)
+			}
+		})
+	}
+}
+
+func TestLoadConfigCriuBin(t *testing.T) {
+	cases := []struct {
+		name       string
+		file       string
+		env        string
+		wantBin    string
+		wantSource string // "file" stands for the config file's source label
+	}{
+		{"default", `{}`, "", "criu", "default"},
+		{"file", `{"criu_bin": "/opt/criu/criu"}`, "", "/opt/criu/criu", "file"},
+		{"command name", `{"criu_bin": "criu-dev"}`, "", "criu-dev", "file"},
+		{"environment overrides file", `{"criu_bin": "/opt/criu/criu"}`, "/usr/sbin/criu", "/usr/sbin/criu", "env:WAYPOINT_CRIU_BIN"},
+		{"relative environment path falls back to file", `{"criu_bin": "/opt/criu/criu"}`, "./criu", "/opt/criu/criu", "file"},
+		{"relative file path is ignored", `{"criu_bin": "build/criu"}`, "", "criu", "default"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			previousBin, previousSource := CriuBin, CriuBinConfig
+			t.Cleanup(func() { CriuBin, CriuBinConfig = previousBin, previousSource })
+			CriuBin, CriuBinConfig = "criu", "default"
+
+			source := loadBooleanConfigForTest(t, tc.file, map[string]string{"WAYPOINT_CRIU_BIN": tc.env})
+			wantSource := tc.wantSource
+			if wantSource == "file" {
+				wantSource = source
+			}
+			if CriuBin != tc.wantBin || CriuBinConfig != wantSource {
+				t.Fatalf("criu_bin = %q from %q, want %q from %q", CriuBin, CriuBinConfig, tc.wantBin, wantSource)
 			}
 		})
 	}

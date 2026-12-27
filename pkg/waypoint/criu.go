@@ -93,7 +93,7 @@ func (m *Manager) createMemoryCheckpoint(pid int, criuPath, prevImagesDir string
 		args = append(args, networkLockArgs(m.networkLock)...)
 	}
 
-	cmd := exec.Command("criu", args...)
+	cmd := exec.Command(CriuBin, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -228,7 +228,7 @@ func restoreForkChild(f *Fork) error {
 		args = append(args, "--inherit-fd", "fd[3]:"+criuNetNSKey)
 		args = append(args, networkLockArgs(f.NetworkLock)...)
 	}
-	cmd := exec.Command("criu", args...)
+	cmd := exec.Command(CriuBin, args...)
 	cmd.ExtraFiles = extraFiles
 	cmd.Dir = f.RootDir
 	var stderr bytes.Buffer
